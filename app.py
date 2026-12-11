@@ -24,11 +24,11 @@ st.markdown("""
 .block-container{padding-top:2.2rem;max-width:1400px}
 .pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.78rem;font-weight:600;margin-right:6px}
 .p-pass{background:#dcfce7;color:#166534}.p-fail{background:#fee2e2;color:#991b1b}
-.p-error{background:#fef3c7;color:#92400e}.p-run{background:#dbeafe;color:#1e40af}.p-muted{background:#e5e7eb;color:#374151}
+.p-error{background:#fef3c7;color:#92400e}.p-ungraded{background:#e2e8f0;color:#334155}.p-run{background:#dbeafe;color:#1e40af}.p-muted{background:#e5e7eb;color:#374151}
 .small{font-size:.85rem;opacity:.8}
 </style>""", unsafe_allow_html=True)
 
-STATUS_COLORS = alt.Scale(domain=["pass", "fail", "error"], range=["#16a34a", "#dc2626", "#d97706"])
+STATUS_COLORS = alt.Scale(domain=["pass", "fail", "error", "ungraded"], range=["#16a34a", "#dc2626", "#d97706", "#94a3b8"])
 
 
 # ------------------------------------------------------------------ auth
@@ -76,7 +76,7 @@ def run_label(r: dict) -> str:
 
 def status_badge(r: dict) -> str:
     st_ = ec.status_of(r)
-    return {"pass": "✅ pass", "fail": "❌ fail", "error": "⚠️ error"}[st_] + (" 👤" if r.get("human") else "")
+    return {"pass": "✅ pass", "fail": "❌ fail", "error": "⚠️ error", "ungraded": "➖ no checks"}[st_] + (" 👤" if r.get("human") else "")
 
 
 def results_df(results: list[dict]) -> pd.DataFrame:
@@ -90,7 +90,9 @@ def results_df(results: list[dict]) -> pd.DataFrame:
                 [ec.describe_check(c["check"]) + (f" ({c['detail']})" if c.get("detail") else "") for c in r["checks"] if not c["pass"]]
                 + [f"{j['rubric']}: {j['reason']}" for j in r["judges"] if not j["pass"]]
             )[:300],
+            "Checks": f"{r.get('checks_passed', 0)}/{r.get('checks_total', 0)}" if r.get("checks_total") else "–",
             "Review": "needed" if ec.needs_review(r) else ("done" if r.get("human") else ""),
+            "Session": r.get("session_id", ""),
             "Latency s": round(r["latency"], 2), "Intent": r.get("intent", ""),
         })
     return pd.DataFrame(rows)
@@ -142,9 +144,29 @@ def show_case(r: dict | None, title: str | None = None, key: str = "") -> None:
             st.caption(f"Notes: {r['notes']}")
     for j in r["judges"]:
         st.markdown(f"{'✅' if j['pass'] else '❌'} **{j['rubric']}** — {num(j['score'], 0)}/5 · {j['reason']}")
-    for c in r["checks"]:
-        st.markdown(f"{'✅' if c['pass'] else '❌'} check · {ec.describe_check(c['check'])}"
-                    + (f" · _{c['detail']}_" if c.get("detail") else ""))
+    if r["checks"]:
+        st.markdown(f"**Deterministic checks** · {r.get('checks_passed', 0)}/{r.get('checks_total', 0)} passed"
+                    + (f" · {r['checks_skipped']} skipped" if r.get("checks_skipped") else ""))
+        for c in r["checks"]:
+            icon = "⏭️" if c.get("skipped") else ("✅" if c["pass"] else "❌")
+            st.markdown(f"{icon} {ec.describe_check(c['check'])}" + (f" · _{c['detail']}_" if c.get("detail") else ""))
+    if r.get("session_id"):
+        sids = r.get("session_ids") or [r["session_id"]]
+        st.caption(f"Session `{r['session_id']}`" + (f" (+{len(sids) - 1} more)" if len(sids) > 1 else "")
+                   + f" · {len(r.get('message_ids') or [])} bot message id(s)")
+        if not r["session_id"].startswith("eval-") and st.button("Show what the bot stored for this session",
+                                                                key=f"hist-{key}-{r['case_id']}", icon=":material/history:"):
+            try:
+                hist = ec.fetch_history(ec.bot_config(), r["session_id"])
+                if hist is None:
+                    st.info("History endpoint not configured (Settings → Chatbot connection).")
+                else:
+                    st.caption(f"{len(hist)} message(s) stored by the bot in this session")
+                    for m in hist:
+                        with st.chat_message("user" if m["role"] == "user" else "assistant"):
+                            st.markdown(m["content"])
+            except Exception as e:
+                st.error(str(e))
     if r.get("human"):
         h = r["human"]
         st.success(f"👤 Human verdict: **{h['verdict']}** by {h.get('reviewer') or '—'} — {h.get('note') or ''}")
@@ -218,11 +240,15 @@ def page_dashboard():
 
     m = st.columns(6)
     m[0].metric("Pass rate", pct(s["pass_rate"]), d("pass_rate"))
-    m[1].metric("Cases", s["cases"], help="Cases executed in the latest run")
+    m[1].metric("Checks passed", pct(s.get("check_pass_rate")),
+                help=f"{s.get('checks_passed', 0)} of {s.get('checks_run', 0)} rule checks passed "
+                     f"({s.get('checks_skipped', 0)} skipped — missing reference data) · {s['cases']} cases graded")
     m[2].metric("Avg judge score", num(s["avg_score"]), d("avg_score", 2))
     m[3].metric("Bot errors", s["errors"], help="HTTP errors / timeouts from the chatbot API")
     m[4].metric("Needs review", s.get("needs_review", 0), help="Human-graded cases, borderline scores and judge errors")
     m[5].metric("p95 latency", f"{num(s.get('p95_latency'))}s")
+    if s.get("checks_skipped"):
+        st.caption(f"⏭️ {s['checks_skipped']} checks skipped because reference data is missing — add it in Settings → Reference data.")
 
     c1, c2 = st.columns([3, 2])
     with c1:
@@ -242,8 +268,8 @@ def page_dashboard():
             width="stretch")
     with c2:
         st.subheader("Result mix")
-        mix = pd.DataFrame({"Status": ["pass", "fail", "error"],
-                            "Cases": [s["passed"], s["cases"] - s["passed"] - s["errors"], s["errors"]]})
+        mix = pd.DataFrame({"Status": ["pass", "fail", "error", "ungraded"],
+                            "Cases": [s["passed"], s["cases"] - s["passed"] - s["errors"], s["errors"], s.get("ungraded", 0)]})
         st.altair_chart(alt.Chart(mix).mark_arc(innerRadius=60).encode(
             theta="Cases:Q", color=alt.Color("Status:N", scale=STATUS_COLORS, legend=alt.Legend(orient="right")),
             tooltip=["Status", "Cases"]).properties(height=260), width="stretch")
@@ -346,15 +372,26 @@ def page_new_run():
 
     rubrics = ec.list_rubrics()
     c1, c2 = st.columns(2)
+    grading = c1.radio("Grading", ["Checks + AI judge", "Checks only (fast, free)"], horizontal=True,
+                       help="Checks only = deterministic rules, no judge calls. Cases without rules show as 'no checks'.")
+    smode = c2.radio("Chat sessions", ["New chat per test case", "One chat for the whole run"], horizontal=True,
+                     help="New chat per test case: every case (and every turn of a multi-turn case) runs in its own session — like real users. "
+                          "One chat for the whole run: all cases are sent one after another in ONE session, to test how context carries over.")
+    if grading.startswith("Checks only"):
+        jc = ec.JudgeConfig(provider="none")
+    c1, c2 = st.columns(2)
     name = c1.text_input("Run name", value=f"{preset} · {datetime.now().strftime('%d %b %H:%M')}")
     notes = c2.text_input("What changed? (notes)", placeholder="e.g. UAT build 0.1.0, new cancellation prompt")
     chosen = st.multiselect("Judge rubrics", [r["name"] for r in rubrics], default=[r["name"] for r in rubrics if r["enabled"]],
                             disabled=jc.provider == "none")
     calls = sum(max(len(c.turns or []), c.repeat, 1) for c in sel)
-    st.caption(f"≈ {calls} chatbot calls and ≈ {len(sel) * max(1, len(chosen)) if jc.provider != 'none' else 0} judge calls.")
+    n_checks = sum(1 for c in sel if c.checks)
+    st.caption(f"≈ {calls} chatbot calls · ≈ {len(sel) * max(1, len(chosen)) if jc.provider != 'none' else 0} judge calls · "
+               f"{n_checks}/{len(sel)} cases have their own deterministic checks (+ {len(ec.get_setting('global_checks', []))} global checks on every reply)")
     if st.button(f"Start run · {len(sel)} cases", type="primary", disabled=not sel, icon=":material/play_arrow:"):
         rid = ec.start_run(name, ds, sel, bot, jc, [r for r in rubrics if r["name"] in chosen],
-                           ec.get_setting("global_checks", []), notes)
+                           ec.get_setting("global_checks", []), notes,
+                           session_mode="shared" if smode.startswith("One chat") else "per_case")
         st.session_state["open_run"] = rid
         st.toast("Run started — it keeps going in the background.", icon="🚀")
         time.sleep(0.6)
@@ -406,11 +443,17 @@ def page_results():
 
     m = st.columns(6)
     m[0].metric(f"Pass rate ({s['passed']}/{s['cases']})", pct(s["pass_rate"]))
-    m[1].metric("Avg judge score", num(s["avg_score"]))
-    m[2].metric("Bot errors", s["errors"])
-    m[3].metric("Needs review", s.get("needs_review", 0))
-    m[4].metric("p50 latency", f"{num(s.get('p50_latency'))}s")
-    m[5].metric("p95 latency", f"{num(s.get('p95_latency'))}s")
+    m[1].metric("Checks passed", pct(s.get("check_pass_rate")),
+                help=f"{s.get('checks_passed', 0)}/{s.get('checks_run', 0)} passed, {s.get('checks_skipped', 0)} skipped")
+    m[2].metric("Avg judge score", num(s["avg_score"]))
+    m[3].metric("Bot errors", s["errors"])
+    m[4].metric("Needs review", s.get("needs_review", 0))
+    m[5].metric("Sessions", s.get("sessions", 0),
+                help="One chat = one session. 'One chat for the whole run' mode shows 1.")
+    mode = (run.get("bot") or {}).get("session_mode", "per_case")
+    st.caption(("Session mode: one chat for the whole run · " if mode == "shared" else "Session mode: new chat per test case · ")
+               + f"grading: {'checks only' if (run.get('judge') or {}).get('provider') == 'none' else 'checks + AI judge'}"
+               + f" · p50 latency {num(s.get('p50_latency'))}s · p95 {num(s.get('p95_latency'))}s")
     if run.get("notes"):
         st.caption(f"Notes: {run['notes']}")
 
@@ -440,6 +483,12 @@ def page_results():
                 st.altair_chart(alt.Chart(lt).mark_boxplot(extent="min-max").encode(
                     x=alt.X("Status:N", title=None), y=alt.Y("Latency s:Q"),
                     color=alt.Color("Status:N", scale=STATUS_COLORS, legend=None)).properties(height=220), width="stretch")
+        if s.get("check_types"):
+            st.markdown("**Deterministic checks by type**")
+            ct = pd.DataFrame([{"Check": k, "What it verifies": ec.CHECK_HELP.get(k, ""), "Passed": v["passed"], "Run": v["run"],
+                                "Skipped": v["skipped"], "Pass rate": v["pass_rate"]} for k, v in s["check_types"].items()]).sort_values("Pass rate")
+            st.dataframe(ct, hide_index=True, width="stretch",
+                         column_config={"Pass rate": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1)})
         if s.get("tools") or s.get("error_types"):
             c1, c2 = st.columns(2)
             if s.get("tools"):
@@ -462,10 +511,10 @@ def page_results():
             st.info("No results yet.")
             return
         f1, f2, f3, f4 = st.columns([2, 2, 2, 3])
-        fs = f1.multiselect("Status", ["✅ pass", "❌ fail", "⚠️ error"], default=["❌ fail", "⚠️ error"])
+        fs = f1.multiselect("Status", ["✅ pass", "❌ fail", "⚠️ error", "➖ no checks"], default=["❌ fail", "⚠️ error"])
         fc = f2.multiselect("Category", sorted(df["Category"].unique()))
         fl = f3.multiselect("Language", sorted(df["Lang"].unique()))
-        q = f4.text_input("Search", placeholder="query or answer text")
+        q = f4.text_input("Search", placeholder="query, answer or session id")
         view = df
         if fs:
             view = view[view["Status"].str.replace(" 👤", "").isin(fs)]
@@ -474,7 +523,8 @@ def page_results():
         if fl:
             view = view[view["Lang"].isin(fl)]
         if q:
-            view = view[view["Query"].str.contains(q, case=False, regex=False) | view["Answer"].str.contains(q, case=False, regex=False)]
+            view = view[view["Query"].str.contains(q, case=False, regex=False) | view["Answer"].str.contains(q, case=False, regex=False)
+                        | view["Session"].str.contains(q, case=False, regex=False)]
         ev = st.dataframe(view, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
                           column_config={"Score": st.column_config.NumberColumn(format="%.1f"),
                                          "Answer": st.column_config.TextColumn(width="large"),
@@ -604,6 +654,14 @@ def page_datasets():
     st.title("Datasets")
     datasets = ec.list_datasets()
     with st.expander("Import a dataset", expanded=not datasets, icon=":material/upload:"):
+        if os.path.exists(ec.SEED_DATASET) and st.button("Reload the bundled MTDC dataset (latest checks)", icon=":material/refresh:",
+                                                         help="Replaces the dataset called 'MTDC chatbot evals' with samples/mtdc_eval_dataset.csv from the repo."):
+            with open(ec.SEED_DATASET, "rb") as f:
+                cs = ec.load_dataset("seed.csv", f.read())
+            old_ds = next((d for d in datasets if d["name"] == "MTDC chatbot evals"), None)
+            ec.save_dataset("MTDC chatbot evals", cs, "Bundled: samples/mtdc_eval_dataset.csv", old_ds["id"] if old_ds else None)
+            st.success(f"Reloaded {len(cs)} cases.")
+            st.rerun()
         t1, t2 = st.tabs(["Upload file", "Google Sheets link"])
         with t1:
             up = st.file_uploader("CSV, JSONL or JSON", type=["csv", "jsonl", "json"])
@@ -654,13 +712,40 @@ def page_datasets():
         st.altair_chart(alt.Chart(lc).mark_arc(innerRadius=50).encode(theta="Cases:Q", color="Language:N",
                         tooltip=["Language", "Cases"]).properties(height=260, title="Languages"), width="stretch")
 
-    t1, t2 = st.tabs(["All cases", f"Needs setup ({len(cases) - run_n})"])
+    t1, t3, t2 = st.tabs(["All cases", "Edit checks", f"Needs setup ({len(cases) - run_n})"])
     with t1:
         st.dataframe(pd.DataFrame([{"ID": c.id, "Category": c.category, "Lang": c.lang, "Type": c.kind if c.runnable else "manual",
                                     "Query": c.display_input(), "Expected": c.expected, "Must include": c.must_include,
                                     "Must NOT": c.must_not, "Grader": c.grader,
-                                    "Auto checks": ", ".join(ec.describe_check(x) for x in c.checks)} for c in cases]),
+                                    "Checks": ", ".join(ec.describe_check(x) for x in c.checks)} for c in cases]),
                      hide_index=True, width="stretch", height=420)
+    with t3:
+        st.caption("Deterministic checks are exact rules — no AI. Most are created automatically from the Grader, Lang, Must include and Must NOT columns; "
+                   "the sheet's **Checks** column adds more, written like `contains: 25% ; contains any: not allowed | not permitted`.")
+        i = st.selectbox("Test case", range(len(cases)), format_func=lambda i: f"{cases[i].id} · {cases[i].category} · {cases[i].display_input()[:70]}",
+                         key="chk-case")
+        c = cases[i]
+        st.markdown(f"**Expected:** {c.expected or '—'}  \n**Must include:** {c.must_include or '—'}  \n**Must NOT:** {c.must_not or '—'}  \n**Grader:** {c.grader or '—'}")
+        df = pd.DataFrame([{"type": x.get("type"), "value": str(x.get("value", "")), "label": x.get("label", "")} for x in c.checks],
+                          columns=["type", "value", "label"])
+        ed = st.data_editor(df, num_rows="dynamic", hide_index=True, width="stretch", key=f"ed-{c.id}",
+                            column_config={"type": st.column_config.SelectboxColumn(options=ec.CHECK_TYPES, required=True, width="medium"),
+                                           "value": st.column_config.TextColumn(help="Text, a | b | c list, regex or number", width="large"),
+                                           "label": st.column_config.TextColumn("label (shown in results)")})
+        with st.expander("What each check type does"):
+            st.dataframe(pd.DataFrame([{"Type": k, "Passes when": v} for k, v in ec.CHECK_HELP.items()]), hide_index=True, width="stretch")
+        b1, b2 = st.columns([1, 4])
+        if b1.button("Save checks", type="primary", key=f"save-chk-{c.id}"):
+            c.checks = [{"type": r["type"], "value": "" if pd.isna(r["value"]) else str(r["value"]),
+                         "label": ("" if pd.isna(r["label"]) else str(r["label"])) or f"{r['type']}: {r['value']}"}
+                        for _, r in ed.iterrows() if r["type"]]
+            ec.save_dataset(ds["name"], cases, ds["source"], ds["id"])
+            st.toast("Checks saved", icon="✅")
+            st.rerun()
+        if b2.button("Reset to automatic", key=f"reset-chk-{c.id}"):
+            c.checks = ec.derive_checks(c)
+            ec.save_dataset(ds["name"], cases, ds["source"], ds["id"])
+            st.rerun()
     with t2:
         st.caption("These rows describe a scenario instead of a literal message. Write the user turns (one per line) to make them runnable. "
                    "Fault-injection rows need your backend team to simulate the tool failure.")
@@ -688,13 +773,14 @@ def page_datasets():
 
 def page_settings():
     st.title("Settings")
-    t1, t2, t3, t4 = st.tabs(["Chatbot connection", "Judge model", "Rubrics", "Checks & templates"])
+    t1, t2, t3, t4, t5 = st.tabs(["Chatbot connection", "Judge model", "Rubrics", "Checks & templates", "Reference data"])
     with t1:
         bot = ec.bot_config()
         presets = {
             "MTDC AI Assistant — UAT": ec.BotConfig(),
             "Local mock of the MTDC API (mock_chatbot.py)": ec.BotConfig(url="http://localhost:8000/chat",
-                                                                          session_url="http://localhost:8000/chat/session"),
+                                                                          session_url="http://localhost:8000/chat/session",
+                                                                          history_url="http://localhost:8000/chat/session/{{session_id}}/history"),
             "Simulated bot v1 (demo, no network)": ec.BotConfig(provider="sim_v1", concurrency=8),
             "Simulated bot v2 (demo, no network)": ec.BotConfig(provider="sim_v2", concurrency=8),
         }
@@ -713,6 +799,9 @@ def page_settings():
             surl = c1.text_input("Create-session URL (optional — called once per test case)", bot.session_url)
             spath = c2.text_input("Session id field", bot.session_id_path)
             sbody = st.text_input("Create-session body (JSON)", bot.session_body)
+            c1, c2 = st.columns([4, 1])
+            hurl = c1.text_input("Session history URL (optional — verifies one chat stayed in one session)", bot.history_url)
+            hpath = c2.text_input("Messages field", bot.history_messages_path)
             headers = st.text_area("Headers (JSON) — use ${ENV_VAR} for secrets", bot.headers, height=70)
             body = st.text_area("Chat body template (JSON)", bot.body_template, height=70,
                                 help="{{input}} latest user message · {{session_id}} · {{language}} en/mr/hi from the Lang column · "
@@ -739,7 +828,8 @@ def page_settings():
                 st.error(f"Invalid JSON: {e}")
                 st.stop()
             new = ec.BotConfig(provider=prov, url=url, method=method, headers=headers, body_template=body, response_path=rpath,
-                               meta_paths=mpaths, session_url=surl, session_body=sbody, session_id_path=spath, base_url=burl,
+                               meta_paths=mpaths, session_url=surl, session_body=sbody, session_id_path=spath,
+                               history_url=hurl, history_messages_path=hpath, base_url=burl,
                                model=bmodel, api_key_env=bkey, system_prompt=sysp, timeout=timeout, concurrency=int(conc))
             ec.set_setting("bot", vars(new))
             st.success("Saved.")
@@ -830,7 +920,11 @@ def page_settings():
         g = pd.DataFrame(ec.get_setting("global_checks", []) or [], columns=["label", "type", "value"])
         ed = st.data_editor(g, num_rows="dynamic", hide_index=True, width="stretch", key="gch",
                             column_config={"type": st.column_config.SelectboxColumn(options=ec.CHECK_TYPES, required=True)})
-        if st.button("Save global checks"):
+        b1, b2 = st.columns([1, 3])
+        if b2.button("Reset to recommended global checks"):
+            ec.set_setting("global_checks", ec.DEFAULT_GLOBAL_CHECKS)
+            st.rerun()
+        if b1.button("Save global checks"):
             ec.set_setting("global_checks", [{"label": r["label"] or "", "type": r["type"], "value": "" if pd.isna(r["value"]) else str(r["value"])}
                                              for _, r in ed.iterrows() if r["type"]])
             st.success("Saved.")
@@ -844,6 +938,22 @@ def page_settings():
             ec.set_setting("templates", {"credentials": [x for x in cred.splitlines() if x.strip()],
                                          "scope": [x for x in scope.splitlines() if x.strip()]})
             st.success("Saved.")
+    with t5:
+        st.caption("The facts deterministic checks compare against. Empty lists mean those checks are **skipped** (shown as ⏭️), not passed.")
+        ref = {**ec.DEFAULT_REFERENCE, **(ec.get_setting("reference", {}) or {})}
+        with st.form("ref"):
+            c1, c2 = st.columns(2)
+            phones = c1.text_area("Official phone numbers (one per line)", "\n".join(ref.get("phones", [])), height=140,
+                                  help="Helpline, toll-free and each resort's number. Any other number in a reply fails 'known_contacts'.")
+            emails = c2.text_area("Official email addresses (one per line)", "\n".join(ref.get("emails", [])), height=140)
+            c1, c2 = st.columns(2)
+            codes = c1.text_area("Valid offer / coupon codes (one per line)", "\n".join(ref.get("codes", [])), height=120)
+            closed = c2.text_area("Closed or non-MTDC properties / services (one per line)", "\n".join(ref.get("closed", [])), height=120,
+                                  help="If a reply mentions one of these it must also say it is closed / no longer run.")
+            if st.form_submit_button("Save reference data", type="primary"):
+                lines = lambda t: [x.strip() for x in t.splitlines() if x.strip()]
+                ec.set_setting("reference", {"phones": lines(phones), "emails": lines(emails), "codes": lines(codes), "closed": lines(closed)})
+                st.success("Saved.")
 
 
 # ------------------------------------------------------------------ navigation
