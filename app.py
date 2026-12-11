@@ -133,9 +133,14 @@ def show_case(r: dict | None, title: str | None = None, key: str = "") -> None:
                 + (f' · intent <code>{r["intent"]}</code>' if r.get("intent") else "") + "</span>", unsafe_allow_html=True)
     if r["error"]:
         st.error(r["error"])
-    for m in r["transcript"]:
+    for i, m in enumerate(r["transcript"]):
         with st.chat_message("user" if m["role"] == "user" else "assistant"):
             st.markdown(m["content"])
+            if m.get("cards"):
+                with st.expander("Cards & buttons shown with this reply", icon=":material/view_carousel:"):
+                    st.code(m["cards"], language=None, wrap_lines=True)
+    if r["transcript"] and not any(m.get("cards") for m in r["transcript"]) and r.get("meta"):
+        st.caption("No cards/buttons were recorded for this run (runs before the cards update only kept the text).")
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("**Expected behaviour**")
@@ -867,6 +872,11 @@ def page_settings():
             c1, c2 = st.columns(2)
             rpath = c1.text_input("Reply field", bot.response_path)
             mpaths = c2.text_input("Extra fields to record", bot.meta_paths)
+            c1, c2 = st.columns(2)
+            apaths = c1.text_input("Cards & buttons fields (shown to the judge)", bot.attachments_paths,
+                                   help="Parts of the reply the chat UI shows next to the text, e.g. results (itinerary, stay cards, prices) "
+                                        "and followup (suggested reply buttons). Leave empty to grade the text only.")
+            lbase = c2.text_input("Base for relative links", bot.link_base, help="/stays/mtdc-tarkarli → https://www.mtdc.co/en/stays/mtdc-tarkarli")
             st.markdown("**LLM API (only for the OpenAI-compatible type)**")
             c1, c2, c3 = st.columns(3)
             burl = c1.text_input("Base URL", bot.base_url)
@@ -887,7 +897,7 @@ def page_settings():
                 st.stop()
             new = ec.BotConfig(provider=prov, url=url, method=method, headers=headers, body_template=body, response_path=rpath,
                                meta_paths=mpaths, session_url=surl, session_body=sbody, session_id_path=spath,
-                               history_url=hurl, history_messages_path=hpath, base_url=burl,
+                               history_url=hurl, history_messages_path=hpath, attachments_paths=apaths, link_base=lbase, base_url=burl,
                                model=bmodel, api_key_env=bkey, system_prompt=sysp, timeout=timeout, concurrency=int(conc))
             ec.set_setting("bot", vars(new))
             st.success("Saved.")
@@ -900,7 +910,10 @@ def page_settings():
                     st.success(f"Connected in {time.time() - t0:.2f}s" + (f" · session `{sid}`" if sid else ""))
                     st.chat_message("assistant").write(reply)
                     if meta:
-                        st.json(meta[0], expanded=False)
+                        if meta[0].get("_cards"):
+                            st.caption("Cards & buttons the judge will see:")
+                            st.code(meta[0]["_cards"], language=None, wrap_lines=True)
+                        st.json({k: v for k, v in meta[0].items() if k != "_cards"}, expanded=False)
                 except Exception as e:
                     st.error(str(e))
     with t2:
