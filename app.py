@@ -102,8 +102,10 @@ def results_df(results: list[dict]) -> pd.DataFrame:
 
 
 def breakdown_df(b: dict, label: str) -> pd.DataFrame:
-    return pd.DataFrame([{label: k, "Pass rate": v["pass_rate"], "Passed": v["passed"], "Cases": v["cases"],
-                          "Avg score": v.get("avg_score")} for k, v in (b or {}).items()]).sort_values("Pass rate")
+    cols = [label, "Pass rate", "Passed", "Cases", "Avg score"]
+    rows = [{label: k, "Pass rate": v.get("pass_rate", 0), "Passed": v.get("passed", 0), "Cases": v.get("cases", 0),
+             "Avg score": v.get("avg_score")} for k, v in (b or {}).items()]
+    return pd.DataFrame(rows, columns=cols).sort_values("Pass rate") if rows else pd.DataFrame(columns=cols)
 
 
 def bar_breakdown(df: pd.DataFrame, label: str, height: int | None = None):
@@ -267,6 +269,9 @@ def page_dashboard():
                               "Pass rate": r["summary"]["pass_rate"],
                               "Error rate": (r["summary"]["errors"] / r["summary"]["cases"]) if r["summary"]["cases"] else 0}
                              for r in reversed(runs[:20]) if r["summary"].get("cases")])
+        if hist.empty:
+            st.caption("No graded runs yet.")
+            hist = pd.DataFrame({"Run": [], "Pass rate": [], "Error rate": []})
         order = list(hist["Run"])
         long = hist.melt(["Run"], ["Pass rate", "Error rate"], var_name="Metric", value_name="Value")
         st.altair_chart(alt.Chart(long).mark_line(point=alt.OverlayMarkDef(size=70)).encode(
@@ -312,7 +317,7 @@ def page_dashboard():
             for cat, b in (r["summary"].get("categories") or {}).items():
                 rows.append({"Run": f"{r['name']} · {datetime.fromtimestamp(r['created']).strftime('%d %b %H:%M')}",
                              "Category": cat, "Pass rate": b["pass_rate"], "Cases": b["cases"]})
-        hm = pd.DataFrame(rows)
+        hm = pd.DataFrame(rows, columns=["Run", "Category", "Pass rate", "Cases"])
         order = list(dict.fromkeys(hm["Run"]))
         st.altair_chart(alt.Chart(hm).mark_rect(cornerRadius=3).encode(
             x=alt.X("Run:N", sort=order, title=None, axis=alt.Axis(labelAngle=-20, labelLimit=180)),
@@ -657,7 +662,7 @@ def page_compare():
     rows = ec.compare(ra, rb)
     counts = pd.Series([r["status"] for r in rows]).value_counts()
     m = st.columns(5)
-    m[0].metric("Pass rate", pct(sb["pass_rate"]), f"{(sb['pass_rate'] - sa['pass_rate']) * 100:+.1f} pts")
+    m[0].metric("Pass rate", pct(sb.get("pass_rate")), f"{(sb.get('pass_rate', 0) - sa.get('pass_rate', 0)) * 100:+.1f} pts")
     m[1].metric("Avg score", num(sb["avg_score"]),
                 f"{sb['avg_score'] - sa['avg_score']:+.2f}" if sa["avg_score"] is not None and sb["avg_score"] is not None else None)
     m[2].metric("Fixed", int(counts.get("fixed", 0)))
@@ -668,7 +673,7 @@ def page_compare():
 
     cats = sorted(set(sa["categories"]) | set(sb["categories"]))
     cd = pd.DataFrame([{"Category": c, "Before": sa["categories"].get(c, {}).get("pass_rate"),
-                        "After": sb["categories"].get(c, {}).get("pass_rate")} for c in cats])
+                        "After": sb["categories"].get(c, {}).get("pass_rate")} for c in cats], columns=["Category", "Before", "After"])
     cd["Change"] = cd["After"] - cd["Before"]
     cd = cd.dropna()
     st.subheader("Change by category")
