@@ -330,7 +330,8 @@ def page_new_run():
     cases: list[ec.Case] = ds["cases"]
     runnable = [c for c in cases if c.runnable]
 
-    preset = st.segmented_control("Preset", ["Full suite", "Smoke test (10)", "Failed in last run", "Custom"], default="Full suite")
+    preset = st.segmented_control("Preset", ["Full suite", "Smoke test (10)", "Random sample", "Failed in last run", "Custom"],
+                                  default="Full suite") or "Full suite"
     cats = sorted({c.category for c in runnable})
     langs = sorted({c.lang or "—" for c in runnable})
     gtypes = sorted({ec.grader_type(c.grader) for c in runnable})
@@ -353,6 +354,44 @@ def page_new_run():
         picks = [rnd.choice(v) for v in by_cat.values()]
         rnd.shuffle(picks)
         sel = picks[:10]
+    elif preset == "Random sample":
+        c1, c2, c3 = st.columns([1, 1, 2])
+        size = c1.number_input("How many cases", min_value=1, max_value=len(runnable), value=min(20, len(runnable)), step=5,
+                               help="e.g. 10 for a quick check, 20–30 for a fuller picture")
+        if "rand_seed" not in st.session_state:
+            st.session_state["rand_seed"] = random.randint(1000, 9999)
+        seed_txt = c2.text_input("Set number", value=str(st.session_state["rand_seed"]),
+                                 help="The same number always picks the same cases, so you can re-run a random set")
+        try:
+            st.session_state["rand_seed"] = int(seed_txt)
+        except ValueError:
+            pass
+        with c3:
+            st.write("")
+            if st.button("🎲 New random set", key="reroll"):
+                st.session_state["rand_seed"] = random.randint(1000, 9999)
+                st.rerun()
+        spread = st.toggle("Spread across categories", value=True,
+                           help="On: picks from every category in turn, so no area is left out. Off: purely random.")
+        rnd = random.Random(st.session_state["rand_seed"])
+        if spread:
+            groups: dict[str, list] = {}
+            for c in runnable:
+                groups.setdefault(c.category, []).append(c)
+            for g in groups.values():
+                rnd.shuffle(g)
+            order = list(groups)
+            rnd.shuffle(order)
+            sel, i = [], 0
+            while len(sel) < size and any(groups.values()):
+                cat = order[i % len(order)]
+                if groups[cat]:
+                    sel.append(groups[cat].pop())
+                i += 1
+        else:
+            sel = rnd.sample(runnable, int(size))
+        st.caption(f"Random set #{st.session_state['rand_seed']}: {len(sel)} cases from "
+                   f"{len({c.category for c in sel})} categories. Click 🎲 for a different set.")
     elif preset == "Failed in last run":
         last = next((r for r in ec.list_runs("completed") if r["dataset_id"] == ds["id"]), None)
         if last:
@@ -380,7 +419,8 @@ def page_new_run():
     if grading.startswith("Checks only"):
         jc = ec.JudgeConfig(provider="none")
     c1, c2 = st.columns(2)
-    name = c1.text_input("Run name", value=f"{preset} · {datetime.now().strftime('%d %b %H:%M')}")
+    label = f"Random {len(sel)} (set #{st.session_state.get('rand_seed')})" if preset == "Random sample" else preset
+    name = c1.text_input("Run name", value=f"{label} · {datetime.now().strftime('%d %b %H:%M')}")
     notes = c2.text_input("What changed? (notes)", placeholder="e.g. UAT build 0.1.0, new cancellation prompt")
     chosen = st.multiselect("Judge rubrics", [r["name"] for r in rubrics], default=[r["name"] for r in rubrics if r["enabled"]],
                             disabled=jc.provider == "none")
@@ -654,13 +694,10 @@ def page_datasets():
     st.title("Datasets")
     datasets = ec.list_datasets()
     with st.expander("Import a dataset", expanded=not datasets, icon=":material/upload:"):
-        if os.path.exists(ec.SEED_DATASET) and st.button("Reload the bundled MTDC dataset (latest checks)", icon=":material/refresh:",
-                                                         help="Replaces the dataset called 'MTDC chatbot evals' with samples/mtdc_eval_dataset.csv from the repo."):
-            with open(ec.SEED_DATASET, "rb") as f:
-                cs = ec.load_dataset("seed.csv", f.read())
-            old_ds = next((d for d in datasets if d["name"] == "MTDC chatbot evals"), None)
-            ec.save_dataset("MTDC chatbot evals", cs, "Bundled: samples/mtdc_eval_dataset.csv", old_ds["id"] if old_ds else None)
-            st.success(f"Reloaded {len(cs)} cases.")
+        if st.button("Reload bundled datasets (latest checks + full conversations)", icon=":material/refresh:",
+                     help="Creates or refreshes 'MTDC chatbot evals' and 'MTDC full conversations' from the samples folder in the repo."):
+            names = ec.load_bundled()
+            st.success("Reloaded: " + ", ".join(names))
             st.rerun()
         t1, t2 = st.tabs(["Upload file", "Google Sheets link"])
         with t1:
