@@ -2,6 +2,7 @@
 
     python run_cli.py --dataset "MTDC chatbot evals" --name "nightly" --min-pass-rate 0.8
     python run_cli.py --ids P01,P02,P14          # just a few cases
+    python run_cli.py --random 20                # 20 random cases (prints the set number)
 
 Exits 1 if the pass rate is below --min-pass-rate. Results appear in the app.
 """
@@ -15,6 +16,8 @@ p.add_argument("--dataset", help="dataset name (default: most recent)")
 p.add_argument("--name", default="CLI run")
 p.add_argument("--notes", default="")
 p.add_argument("--ids", default="", help="comma-separated case IDs")
+p.add_argument("--random", type=int, default=0, help="run N random cases")
+p.add_argument("--seed", type=int, default=None, help="set number for --random (same number = same cases)")
 p.add_argument("--min-pass-rate", type=float, default=0.0)
 a = p.parse_args()
 
@@ -24,6 +27,11 @@ cases = [c for c in ds["cases"] if c.runnable]
 if a.ids:
     want = {x.strip() for x in a.ids.split(",")}
     cases = [c for c in cases if c.id in want]
+if a.random:
+    import random
+    seed = a.seed if a.seed is not None else random.randint(1000, 9999)
+    cases = random.Random(seed).sample(cases, min(a.random, len(cases)))
+    print(f"Random set #{seed}")
 bot, jc = ec.bot_config(), ec.judge_config()
 print(f"{len(cases)} cases · bot {bot.url if bot.provider == 'http' else bot.provider} · judge {jc.provider}/{jc.model}")
 rid = ec.start_run(a.name, ds, cases, bot, jc, [r for r in ec.list_rubrics() if r["enabled"]],
