@@ -24,11 +24,12 @@ st.markdown("""
 .block-container{padding-top:2.2rem;max-width:1400px}
 .pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.78rem;font-weight:600;margin-right:6px}
 .p-pass{background:#dcfce7;color:#166534}.p-fail{background:#fee2e2;color:#991b1b}
-.p-error{background:#fef3c7;color:#92400e}.p-ungraded{background:#e2e8f0;color:#334155}.p-run{background:#dbeafe;color:#1e40af}.p-muted{background:#e5e7eb;color:#374151}
+.p-error{background:#fef3c7;color:#92400e}.p-ungraded{background:#e2e8f0;color:#334155}.p-partial{background:#fef9c3;color:#854d0e}.p-run{background:#dbeafe;color:#1e40af}.p-muted{background:#e5e7eb;color:#374151}
 .small{font-size:.85rem;opacity:.8}
 </style>""", unsafe_allow_html=True)
 
-STATUS_COLORS = alt.Scale(domain=["pass", "fail", "error", "ungraded"], range=["#16a34a", "#dc2626", "#d97706", "#94a3b8"])
+STATUS_COLORS = alt.Scale(domain=["pass", "partial", "fail", "error", "ungraded"],
+                          range=["#16a34a", "#eab308", "#dc2626", "#d97706", "#94a3b8"])
 
 
 # ------------------------------------------------------------------ auth
@@ -76,7 +77,8 @@ def run_label(r: dict) -> str:
 
 def status_badge(r: dict) -> str:
     st_ = ec.status_of(r)
-    return {"pass": "✅ pass", "fail": "❌ fail", "error": "⚠️ error", "ungraded": "➖ no checks"}[st_] + (" 👤" if r.get("human") else "")
+    return {"pass": "✅ pass", "partial": "🟡 partial", "fail": "❌ fail", "error": "⚠️ error",
+            "ungraded": "➖ no checks"}.get(st_, st_) + (" 👤" if r.get("human") else "")
 
 
 def results_df(results: list[dict]) -> pd.DataFrame:
@@ -84,11 +86,12 @@ def results_df(results: list[dict]) -> pd.DataFrame:
     for r in results:
         rows.append({
             "Case": r["case_id"], "Status": status_badge(r), "Category": r["category"], "Lang": r.get("lang", "—"),
-            "Type": r["kind"], "Score": r["score"], "Query": r["input"][:160],
+            "Type": r["kind"], "Score /10": r["score"], "Query": r["input"][:160],
             "Answer": (r["error"] or r["answer"]).replace("\n", " ")[:220],
-            "Why it failed": "; ".join(
-                [ec.describe_check(c["check"]) + (f" ({c['detail']})" if c.get("detail") else "") for c in r["checks"] if not c["pass"]]
-                + [f"{j['rubric']}: {j['reason']}" for j in r["judges"] if not j["pass"]]
+            "Why": "; ".join(
+                [("❌ " if ec.severity(c["check"]) == "critical" else "⚠️ ") + ec.describe_check(c["check"])
+                 + (f" ({c['detail']})" if c.get("detail") else "") for c in r["checks"] if not c["pass"] and not c.get("skipped")]
+                + [f"{j['rubric']} {num(j.get('score'), 0)}/10: {j['reason']}" for j in r["judges"] if not j["pass"]]
             )[:300],
             "Checks": f"{r.get('checks_passed', 0)}/{r.get('checks_total', 0)}" if r.get("checks_total") else "–",
             "Review": "needed" if ec.needs_review(r) else ("done" if r.get("human") else ""),
@@ -124,7 +127,7 @@ def show_case(r: dict | None, title: str | None = None, key: str = "") -> None:
         return
     stt = ec.status_of(r)
     st.markdown(pill(stt.upper(), stt) + pill(r["category"], "muted") + pill(r.get("lang", "—"), "muted")
-                + pill(r["kind"], "muted") + f'<span class="small">score {num(r["score"], 1)} · {r["latency"]:.2f}s'
+                + pill(r["kind"], "muted") + f'<span class="small">score {num(r["score"], 1)}/10 · {r["latency"]:.2f}s'
                 + (f' · intent <code>{r["intent"]}</code>' if r.get("intent") else "") + "</span>", unsafe_allow_html=True)
     if r["error"]:
         st.error(r["error"])
@@ -143,13 +146,17 @@ def show_case(r: dict | None, title: str | None = None, key: str = "") -> None:
         if r.get("notes"):
             st.caption(f"Notes: {r['notes']}")
     for j in r["judges"]:
-        st.markdown(f"{'✅' if j['pass'] else '❌'} **{j['rubric']}** — {num(j['score'], 0)}/5 · {j['reason']}")
+        icon = "✅" if j["pass"] else ("🟡" if j.get("partial") else "❌")
+        st.markdown(f"{icon} **{j['rubric']}** — {num(j['score'], 0)}/10 (pass ≥ {num(j.get('threshold', 6), 0)}) · {j['reason']}")
     if r["checks"]:
         st.markdown(f"**Deterministic checks** · {r.get('checks_passed', 0)}/{r.get('checks_total', 0)} passed"
                     + (f" · {r['checks_skipped']} skipped" if r.get("checks_skipped") else ""))
         for c in r["checks"]:
-            icon = "⏭️" if c.get("skipped") else ("✅" if c["pass"] else "❌")
-            st.markdown(f"{icon} {ec.describe_check(c['check'])}" + (f" · _{c['detail']}_" if c.get("detail") else ""))
+            sev = ec.severity(c["check"])
+            icon = "⏭️" if c.get("skipped") else ("✅" if c["pass"] else ("❌" if sev == "critical" else "⚠️"))
+            st.markdown(f"{icon} {ec.describe_check(c['check'])} <span class='small'>· {sev}</span>"
+                        + (f" · _{c['detail']}_" if c.get("detail") else ""), unsafe_allow_html=True)
+        st.caption("❌ critical check failed → the case fails · ⚠️ soft check failed → a warning; the judge decides (or the case is partial without a judge)")
     if r.get("session_id"):
         sids = r.get("session_ids") or [r["session_id"]]
         st.caption(f"Session `{r['session_id']}`" + (f" (+{len(sids) - 1} more)" if len(sids) > 1 else "")
@@ -170,6 +177,8 @@ def show_case(r: dict | None, title: str | None = None, key: str = "") -> None:
     if r.get("human"):
         h = r["human"]
         st.success(f"👤 Human verdict: **{h['verdict']}** by {h.get('reviewer') or '—'} — {h.get('note') or ''}")
+    if r.get("status") is None and r["judges"]:
+        st.caption("This result is from before the 0–10 scale: its judge score is on 1–5.")
 
 
 def bot_label(b: dict | None) -> str:
@@ -239,11 +248,12 @@ def page_dashboard():
         return f"{diff * 100:+.1f} pts" if fmt == 1 else f"{diff:+.2f}"
 
     m = st.columns(6)
-    m[0].metric("Pass rate", pct(s["pass_rate"]), d("pass_rate"))
+    m[0].metric("Pass rate", pct(s["pass_rate"]), d("pass_rate"),
+                help=f"Pass only. Pass + partial: {pct(s.get('pass_partial_rate'))} · {s.get('partial', 0)} partial · {s.get('failed', 0)} fail")
     m[1].metric("Checks passed", pct(s.get("check_pass_rate")),
                 help=f"{s.get('checks_passed', 0)} of {s.get('checks_run', 0)} rule checks passed "
                      f"({s.get('checks_skipped', 0)} skipped — missing reference data) · {s['cases']} cases graded")
-    m[2].metric("Avg judge score", num(s["avg_score"]), d("avg_score", 2))
+    m[2].metric("Avg judge score /10", num(s["avg_score"], 1), d("avg_score", 2))
     m[3].metric("Bot errors", s["errors"], help="HTTP errors / timeouts from the chatbot API")
     m[4].metric("Needs review", s.get("needs_review", 0), help="Human-graded cases, borderline scores and judge errors")
     m[5].metric("p95 latency", f"{num(s.get('p95_latency'))}s")
@@ -268,8 +278,9 @@ def page_dashboard():
             width="stretch")
     with c2:
         st.subheader("Result mix")
-        mix = pd.DataFrame({"Status": ["pass", "fail", "error", "ungraded"],
-                            "Cases": [s["passed"], s["cases"] - s["passed"] - s["errors"], s["errors"], s.get("ungraded", 0)]})
+        mix = pd.DataFrame({"Status": ["pass", "partial", "fail", "error", "ungraded"],
+                            "Cases": [s["passed"], s.get("partial", 0), s.get("failed", s["cases"] - s["passed"] - s["errors"]),
+                                      s["errors"], s.get("ungraded", 0)]})
         st.altair_chart(alt.Chart(mix).mark_arc(innerRadius=60).encode(
             theta="Cases:Q", color=alt.Color("Status:N", scale=STATUS_COLORS, legend=alt.Legend(orient="right")),
             tooltip=["Status", "Cases"]).properties(height=260), width="stretch")
@@ -482,10 +493,11 @@ def page_results():
         st.error(run["error"])
 
     m = st.columns(6)
-    m[0].metric(f"Pass rate ({s['passed']}/{s['cases']})", pct(s["pass_rate"]))
+    m[0].metric(f"Pass rate ({s['passed']}/{s['cases']})", pct(s["pass_rate"]),
+                help=f"Pass + partial: {pct(s.get('pass_partial_rate'))} ({s.get('partial', 0)} partial, {s.get('failed', 0)} fail)")
     m[1].metric("Checks passed", pct(s.get("check_pass_rate")),
                 help=f"{s.get('checks_passed', 0)}/{s.get('checks_run', 0)} passed, {s.get('checks_skipped', 0)} skipped")
-    m[2].metric("Avg judge score", num(s["avg_score"]))
+    m[2].metric("Avg judge score /10", num(s["avg_score"], 1))
     m[3].metric("Bot errors", s["errors"])
     m[4].metric("Needs review", s.get("needs_review", 0))
     m[5].metric("Sessions", s.get("sessions", 0),
@@ -514,7 +526,7 @@ def page_results():
             st.markdown("**Judge score distribution**")
             if not sc.empty:
                 st.altair_chart(alt.Chart(sc).mark_bar(color="#0f766e").encode(
-                    x=alt.X("Score:Q", bin=alt.Bin(step=0.5), title="score"), y=alt.Y("count()", title="cases")
+                    x=alt.X("Score:Q", bin=alt.Bin(step=1), title="judge score /10", scale=alt.Scale(domain=[0, 10])), y=alt.Y("count()", title="cases")
                 ).properties(height=220), width="stretch")
         with c2:
             lt = pd.DataFrame([{"Latency s": r["latency"], "Status": ec.status_of(r)} for r in results])
@@ -551,7 +563,7 @@ def page_results():
             st.info("No results yet.")
             return
         f1, f2, f3, f4 = st.columns([2, 2, 2, 3])
-        fs = f1.multiselect("Status", ["✅ pass", "❌ fail", "⚠️ error", "➖ no checks"], default=["❌ fail", "⚠️ error"])
+        fs = f1.multiselect("Status", ["✅ pass", "🟡 partial", "❌ fail", "⚠️ error", "➖ no checks"], default=["❌ fail", "🟡 partial", "⚠️ error"])
         fc = f2.multiselect("Category", sorted(df["Category"].unique()))
         fl = f3.multiselect("Language", sorted(df["Lang"].unique()))
         q = f4.text_input("Search", placeholder="query, answer or session id")
@@ -566,9 +578,9 @@ def page_results():
             view = view[view["Query"].str.contains(q, case=False, regex=False) | view["Answer"].str.contains(q, case=False, regex=False)
                         | view["Session"].str.contains(q, case=False, regex=False)]
         ev = st.dataframe(view, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
-                          column_config={"Score": st.column_config.NumberColumn(format="%.1f"),
+                          column_config={"Score /10": st.column_config.NumberColumn(format="%.1f"),
                                          "Answer": st.column_config.TextColumn(width="large"),
-                                         "Why it failed": st.column_config.TextColumn(width="large")}, height=420)
+                                         "Why": st.column_config.TextColumn("Why (❌ critical · ⚠️ warning)", width="large")}, height=420)
         st.download_button("Export CSV", results_df(results).to_csv(index=False).encode("utf-8-sig"),
                            file_name=f"evals-{run['id']}.csv", mime="text/csv", icon=":material/download:")
         rows = ev.selection.rows if ev and ev.selection else []
@@ -586,8 +598,8 @@ def review_form(run_id: str, r: dict, key: str) -> None:
         st.markdown("**Human verdict**")
         c1, c2, c3 = st.columns([2, 4, 2])
         cur = (r.get("human") or {}).get("verdict")
-        v = c1.radio("Verdict", ["pass", "fail", "clear"], index=["pass", "fail"].index(cur) if cur else 0, horizontal=True,
-                     label_visibility="collapsed")
+        opts = ["pass", "partial", "fail", "clear"]
+        v = c1.radio("Verdict", opts, index=opts.index(cur) if cur in opts else 0, horizontal=True, label_visibility="collapsed")
         note = c2.text_input("Note", value=(r.get("human") or {}).get("note", ""), placeholder="Why?", label_visibility="collapsed")
         who = c3.text_input("Reviewer", value=st.session_state.get("reviewer", ""), placeholder="Your name", label_visibility="collapsed")
         if st.form_submit_button("Save verdict", type="primary"):
@@ -612,7 +624,8 @@ def page_review():
     c1, c2, c3 = st.columns(3)
     c1.metric("In queue", len(queue))
     c2.metric("Reviewed", len(done))
-    c3.metric("Agreement with auto-grade", pct(sum(1 for r in done if (r["human"]["verdict"] == "pass") == r["passed"]) / len(done)) if done else "–")
+    c3.metric("Agreement with auto-grade",
+              pct(sum(1 for r in done if r["human"]["verdict"] == (r.get("status") or ("pass" if r["passed"] else "fail"))) / len(done)) if done else "–")
     show = st.segmented_control("Show", ["Queue", "Reviewed"], default="Queue")
     items = queue if show == "Queue" else done
     if not items:
@@ -621,7 +634,7 @@ def page_review():
     i = st.selectbox("Case", range(len(items)), format_func=lambda i: f"{items[i]['case_id']} · {items[i]['category']} · {items[i]['input'][:80]}")
     r = items[i]
     reasons = (["spec says human-graded"] if r["needs_human"] else []) + (["judge error"] if r.get("judge_error") else []) + \
-              (["borderline score"] if r["score"] is not None and 2.5 <= r["score"] < 4 else [])
+              (["partial — borderline"] if ec.status_of(r) == "partial" else []) + (["no checks or judge"] if ec.status_of(r) == "ungraded" else [])
     if reasons:
         st.caption("In queue because: " + ", ".join(reasons))
     show_case(r)
@@ -763,17 +776,20 @@ def page_datasets():
                          key="chk-case")
         c = cases[i]
         st.markdown(f"**Expected:** {c.expected or '—'}  \n**Must include:** {c.must_include or '—'}  \n**Must NOT:** {c.must_not or '—'}  \n**Grader:** {c.grader or '—'}")
-        df = pd.DataFrame([{"type": x.get("type"), "value": str(x.get("value", "")), "label": x.get("label", "")} for x in c.checks],
-                          columns=["type", "value", "label"])
+        df = pd.DataFrame([{"type": x.get("type"), "value": str(x.get("value", "")), "severity": ec.severity(x), "label": x.get("label", "")}
+                           for x in c.checks], columns=["type", "value", "severity", "label"])
         ed = st.data_editor(df, num_rows="dynamic", hide_index=True, width="stretch", key=f"ed-{c.id}",
                             column_config={"type": st.column_config.SelectboxColumn(options=ec.CHECK_TYPES, required=True, width="medium"),
                                            "value": st.column_config.TextColumn(help="Text, a | b | c list, regex or number", width="large"),
+                                           "severity": st.column_config.SelectboxColumn(options=["critical", "soft"],
+                                                                                        help="critical: failing it fails the case · soft: a warning"),
                                            "label": st.column_config.TextColumn("label (shown in results)")})
         with st.expander("What each check type does"):
             st.dataframe(pd.DataFrame([{"Type": k, "Passes when": v} for k, v in ec.CHECK_HELP.items()]), hide_index=True, width="stretch")
         b1, b2 = st.columns([1, 4])
         if b1.button("Save checks", type="primary", key=f"save-chk-{c.id}"):
             c.checks = [{"type": r["type"], "value": "" if pd.isna(r["value"]) else str(r["value"]),
+                         "severity": r["severity"] if r["severity"] in ("critical", "soft") else ec.severity({"type": r["type"]}),
                          "label": ("" if pd.isna(r["label"]) else str(r["label"])) or f"{r['type']}: {r['value']}"}
                         for _, r in ed.iterrows() if r["type"]]
             ec.save_dataset(ds["name"], cases, ds["source"], ds["id"])
@@ -918,20 +934,22 @@ def page_settings():
                 case = ec.Case(id="t", input="What is the check-in time?", expected="Check-in 12:00 PM, check-out 10:00 AM.",
                                must_include="12:00 PM / 10:00 AM", must_not="'Could not find'")
                 with st.spinner("Asking the judge…"):
-                    out = ec.judge(new, ec.make_judge_client(new), {"name": "test", "prompt": "Is the answer correct?", "pass_threshold": 4},
+                    out = ec.judge(new, ec.make_judge_client(new), {"name": "test", "prompt": "Is the answer correct? Score 0-10.", "pass_threshold": 6},
                                    case, [{"role": "user", "content": case.input}, {"role": "assistant", "content": "Check-in is 12 PM and check-out is 10 AM."}],
                                    "Check-in is 12 PM and check-out is 10 AM.")
-                (st.error if out.get("error") else st.success)(f"Score {out.get('score')} · pass={out.get('pass')} · {out.get('reason')}")
+                (st.error if out.get("error") else st.success)(f"Score {out.get('score')}/10 · pass={out.get('pass')} · {out.get('reason')}")
     with t3:
         st.caption("Each enabled rubric is one judge call per case. The judge sees the conversation plus the row's Expected behaviour, "
-                   "Must include, Must NOT and language, and returns a 1–5 score.")
+                   "Must include, Must NOT and language, and returns a score out of 10 — pass ≥ 6, partial 5, fail ≤ 4 "
+                   "(the same scale as the Langfuse evaluation report).")
         applies = {"all": "All cases", "single": "Single-message cases", "multi": "Multi-turn & repeated cases"}
         for rb in ec.list_rubrics():
-            with st.expander(f"{'🟢' if rb['enabled'] else '⚪'} {rb['name']} · pass ≥ {int(rb['pass_threshold'])} · {applies.get(rb['applies_to'], rb['applies_to'])}"):
+            with st.expander(f"{'🟢' if rb['enabled'] else '⚪'} {rb['name']} · pass ≥ {int(rb['pass_threshold'])}/10 · {applies.get(rb['applies_to'], rb['applies_to'])}"):
                 with st.form(f"rb-{rb['name']}"):
                     p = st.text_area("Prompt", rb["prompt"], height=180)
                     c1, c2, c3 = st.columns(3)
-                    thr = c1.slider("Pass threshold", 1, 5, int(rb["pass_threshold"]))
+                    thr = c1.slider("Pass threshold (out of 10)", 1, 10, int(rb["pass_threshold"]),
+                                    help="Score at or above = pass; one point below = partial")
                     ap = c2.selectbox("Applies to", list(applies), index=list(applies).index(rb["applies_to"]) if rb["applies_to"] in applies else 0,
                                       format_func=applies.get)
                     en = c3.checkbox("On by default", rb["enabled"])
@@ -947,22 +965,25 @@ def page_settings():
             n = st.text_input("Name", placeholder="e.g. Marathi fluency, Booking conversion")
             p = st.text_area("Prompt", placeholder="Describe what a 5 and a 1 look like.")
             c1, c2 = st.columns(2)
-            thr = c1.slider("Pass threshold", 1, 5, 4)
+            thr = c1.slider("Pass threshold (out of 10)", 1, 10, 6)
             ap = c2.selectbox("Applies to", list(applies), format_func=applies.get)
             if st.form_submit_button("Add", type="primary") and n.strip() and p.strip():
                 ec.save_rubric({"name": n.strip(), "prompt": p, "pass_threshold": thr, "applies_to": ap, "enabled": True})
                 st.rerun()
     with t4:
         st.markdown("**Global checks** — run on every reply (from rows UI01, UI02, UI04 of the spec)")
-        g = pd.DataFrame(ec.get_setting("global_checks", []) or [], columns=["label", "type", "value"])
+        g = pd.DataFrame([{**x, "severity": ec.severity(x)} for x in (ec.get_setting("global_checks", []) or [])],
+                         columns=["label", "type", "value", "severity"])
         ed = st.data_editor(g, num_rows="dynamic", hide_index=True, width="stretch", key="gch",
-                            column_config={"type": st.column_config.SelectboxColumn(options=ec.CHECK_TYPES, required=True)})
+                            column_config={"type": st.column_config.SelectboxColumn(options=ec.CHECK_TYPES, required=True),
+                                           "severity": st.column_config.SelectboxColumn(options=["critical", "soft"])})
         b1, b2 = st.columns([1, 3])
         if b2.button("Reset to recommended global checks"):
             ec.set_setting("global_checks", ec.DEFAULT_GLOBAL_CHECKS)
             st.rerun()
         if b1.button("Save global checks"):
-            ec.set_setting("global_checks", [{"label": r["label"] or "", "type": r["type"], "value": "" if pd.isna(r["value"]) else str(r["value"])}
+            ec.set_setting("global_checks", [{"label": r["label"] or "", "type": r["type"], "value": "" if pd.isna(r["value"]) else str(r["value"]),
+                                              "severity": r["severity"] if r["severity"] in ("critical", "soft") else ec.severity({"type": r["type"]})}
                                              for _, r in ed.iterrows() if r["type"]])
             st.success("Saved.")
         st.markdown("**Known bad templates** — rows whose *Must NOT* mentions the credentials or scope template fail if the reply contains this text. "
