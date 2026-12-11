@@ -51,6 +51,9 @@ class BotConfig:
     # optional: read back what the bot stored for a session (used to verify one chat = one session)
     history_url: str = "https://api-mtdc-ai-assistant-uat.jedix.co/chat/session/{{session_id}}/history"
     history_messages_path: str = "messages"
+    # cards & buttons the chat UI shows next to the text (itinerary, stay cards, prices, suggested replies)
+    attachments_paths: str = "results, followup"
+    link_base: str = "https://www.mtdc.co/en"
     # --- openai_compatible (if the "chatbot" is an LLM + system prompt)
     base_url: str = ""
     model: str = ""
@@ -422,6 +425,81 @@ class BotError(Exception):
     pass
 
 
+_SKIP_KEYS = {"image", "images", "maps_url", "latitude", "longitude", "rating_count", "categories", "id", "designation",
+              "content", "slug", "photo", "photos", "thumbnail", "icon"}
+_PRICE_KEYS = ("lowest_price", "price", "starting_price", "rate", "tariff")
+_URL_KEYS = ("booking_url", "url", "link", "href")
+
+
+def _abs(url: str, base: str) -> str:
+    return url if not url or url.startswith("http") else base.rstrip("/") + "/" + url.lstrip("/")
+
+
+_SECTION_LABELS = {"trip": "Itinerary card", "price": "Room prices card", "destination": "Destination cards",
+                   "destinations": None, "stays": "Stay cards", "stay": None, "rooms": None, "days": None, "stops": None,
+                   "food": "Food", "nearby_mtdc_resort": None, "results": None, "followup": None}
+
+
+def render_attachments(data: Any, base: str, limit: int = 2500) -> str:
+    """Turn the structured cards the chat UI shows (itineraries, stay cards, prices, destinations, buttons) into short
+    readable lines, so the judge and the checks see what the user saw, not just the text bubble."""
+    lines: list[str] = []
+    skip = _SKIP_KEYS | {"pin", "location", "rank", "order", "price_kind", "scope", "compared", "rating", "distance_km",
+                         "primary_category", "description"}
+
+    def scalar(v: Any) -> bool:
+        return not isinstance(v, (dict, list))
+
+    def walk(o: Any, depth: int, ind: str) -> None:
+        if len(lines) > 70 or depth > 8:
+            return
+        if isinstance(o, list):
+            for x in o[:15]:
+                walk(x, depth + 1, ind)
+            return
+        if not isinstance(o, dict):
+            return
+        name = o.get("name") or o.get("room_name") or o.get("title")
+        if isinstance(name, str) and name.strip():
+            label = name.strip()
+            if o.get("day") is not None and not label.lower().startswith("day"):
+                label = f"Day {o['day']}: {label}"
+            bits = [label]
+            for k in ("category", "duration"):
+                if isinstance(o.get(k), str):
+                    bits.append(o[k])
+            for k in _PRICE_KEYS:
+                if isinstance(o.get(k), (int, float)) and o[k]:
+                    bits.append(f"₹{o[k]:,.0f}")
+                    break
+            for k in _URL_KEYS:
+                if isinstance(o.get(k), str) and o[k]:
+                    bits.append(_abs(o[k], base))
+                    break
+            lines.append(ind + "- " + " · ".join(bits))
+        if o.get("check_in") or o.get("check_out"):
+            lines.append(ind + f"- dates: {o.get('check_in', '?')} → {o.get('check_out', '?')}")
+        for k, v in o.items():
+            if k in skip or scalar(v) or not v:
+                continue
+            sub = ind + ("  " if name else "")
+            lab = _SECTION_LABELS.get(k, k.replace("_", " ").capitalize())
+            if lab:
+                lines.append(sub + f"[{lab}]")
+            walk(v, depth + 1, sub)
+
+    buttons: list[str] = []
+    if isinstance(data, dict) and isinstance(data.get("followup"), list):
+        buttons = [str(b) for b in data["followup"] if b]
+        data = {k: v for k, v in data.items() if k != "followup"}
+    walk(data, 0, "")
+    if buttons:
+        lines.append("[Suggested reply buttons] " + " | ".join(buttons))
+    out = [l for i, l in enumerate(lines) if i == 0 or l != lines[i - 1]]
+    text = "\n".join(out)
+    return text[:limit] + ("\n…" if len(text) > limit else "")
+
+
 def create_session(cfg: BotConfig, case_id: str) -> str | None:
     if cfg.provider != "http" or not cfg.session_url.strip():
         return None
@@ -467,6 +545,16 @@ def call_bot(cfg: BotConfig, messages: list[dict], session_id: str, client=None,
                 meta[p] = extract_path(data, p)
             except Exception:
                 pass
+        parts = {}
+        for p in [x.strip() for x in (cfg.attachments_paths or "").split(",") if x.strip()]:
+            try:
+                v = extract_path(data, p)
+                if v:
+                    parts[p] = v
+            except Exception:
+                pass
+        if parts:
+            meta["_cards"] = render_attachments(parts, cfg.link_base)
         meta_out.append(meta)
     out = extract_path(data, cfg.response_path)
     return out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
@@ -488,6 +576,9 @@ SOFT_TYPES = {"contains", "contains_all", "contains_any", "mentions", "mentions_
 def severity(chk: dict) -> str:
     return chk.get("severity") or ("soft" if chk.get("type") in SOFT_TYPES else "critical")
 
+
+# "does the reply include X" checks also look at the cards/buttons the UI shows next to the text
+USES_CARDS = {"contains", "contains_all", "contains_any", "mentions", "mentions_all", "regex", "link_present"}
 
 # checks that must hold on EVERY reply of a conversation (others are checked on the whole answer)
 PER_REPLY = {"not_template", "links_domain", "links_live", "not_regex", "max_len", "not_contains", "not_contains_any",
@@ -699,13 +790,22 @@ def checks_to_text(checks: list[dict]) -> str:
 JUDGE_SYSTEM = (
     "You are a strict, fair QA evaluator for a production customer-facing chatbot. "
     "Grade ONLY against the rubric and the test case specification. Do not reward length. "
+    "The chat UI shows cards and buttons (itineraries, stay cards with prices and booking links, room rates, suggested "
+    "replies) next to the text bubble; they are part of the reply the user saw, so count them. "
     "Reply with ONLY a JSON object, no prose, no code fences: "
     '{"score": <integer 0-10>, "pass": <true|false>, "reason": "<one or two sentences naming what was right or wrong>"}'
 )
 
 
+def _render_turn(m: dict) -> str:
+    line = f"{m['role'].upper()}: {m['content']}"
+    if m.get("cards"):
+        line += "\n  [Shown on screen with this reply: cards and buttons]\n" + "\n".join("  " + x for x in m["cards"].splitlines())
+    return line
+
+
 def build_judge_prompt(rubric_prompt: str, case: Case, transcript: list[dict], answer: str) -> str:
-    convo = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in transcript)
+    convo = "\n".join(_render_turn(m) for m in transcript)
     spec = []
     if case.expected:
         spec.append(f"- Expected behaviour: {case.expected}")
@@ -722,7 +822,8 @@ def build_judge_prompt(rubric_prompt: str, case: Case, transcript: list[dict], a
     parts = [f"## Rubric\n{rubric_prompt.strip()}", "## Test case specification\n" + ("\n".join(spec) or "(none)"),
              f"## Conversation\n{convo}"]
     if case.kind in ("single", "history"):
-        parts.append(f"## Answer being graded\n{answer}")
+        last = next((m for m in reversed(transcript) if m["role"] == "assistant"), None)
+        parts.append("## Answer being graded\n" + (_render_turn(last).split(": ", 1)[1] if last else answer))
     else:
         parts.append("## What is graded\nThe assistant's behaviour across the whole conversation above.")
     parts.append("Return the JSON object now.")
@@ -1028,12 +1129,16 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
     sids: list[str] = []
     latencies: list[float] = []
 
+    cards_by_reply: list[str] = []
+
     def ask(msgs: list[dict], sid: str) -> str:
         nonlocal calls
         calls += 1
         t = time.time()
-        out = call_bot(bot, msgs, sid, bot_client, lang, metas)
+        n_before = len(metas)
+        out = call_bot(bot, [{"role": m["role"], "content": m["content"]} for m in msgs], sid, bot_client, lang, metas)
         latencies.append(time.time() - t)
+        cards_by_reply.append(metas[-1].get("_cards", "") if len(metas) > n_before else "")
         real = (metas[-1].get("sessionId") if metas and isinstance(metas[-1], dict) else None) or sid
         if real and real not in sids:
             sids.append(real)
@@ -1067,6 +1172,13 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
         if transcript and transcript[-1]["role"] == "user":
             transcript.append({"role": "assistant", "content": f"⚠️ {error}"})
     latency = (time.time() - t0) / max(1, calls)
+    # attach the cards/buttons shown with each reply to that assistant message
+    ai = [i for i, m in enumerate(transcript) if m["role"] == "assistant" and not m["content"].startswith("⚠️")]
+    for i, cards in zip(ai[-len(cards_by_reply):] if cards_by_reply else [], cards_by_reply):
+        if cards:
+            transcript[i]["cards"] = cards
+    all_cards = "\n".join(c for c in cards_by_reply if c)
+    answer_full = answer + ("\n\n[Cards and buttons shown with the replies]\n" + all_cards if all_cards else "")
 
     replies = [m["content"] for m in transcript if m["role"] == "assistant"]
     ctx = {"replies": replies_for_consistency or replies, "latency": max(latencies) if latencies else None,
@@ -1081,7 +1193,9 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
                 bad = [r for r in res if not r["pass"]]
                 out = dict(bad[0] if bad else res[0])
             else:
-                out = run_check(c, answer, templates, ref, ctx)
+                # what the user SAW (text + cards) counts for "does it include X" checks; rule checks look at the text
+                text = answer_full if c.get("type") in USES_CARDS else answer
+                out = run_check(c, text, templates, ref, ctx)
             out["scope"] = "global" if i < n_global else "case"
             checks.append(out)
         # one chat = one session: verify against the bot's own history for multi-turn conversations
@@ -1096,7 +1210,7 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
         for rb in rubrics:
             ap = rb.get("applies_to", "all")
             if ap == "all" or (ap == "multi" and case.kind in ("multi-turn", "repeat")) or (ap == "single" and case.kind in ("single", "history")):
-                judges.append(judge(jcfg, jclient, rb, case, transcript, answer))
+                judges.append(judge(jcfg, jclient, rb, case, transcript, answer_full))
     active = [c for c in checks if not c.get("skipped")]
     checks_pass = all(c["pass"] for c in active)
     crit = [c for c in active if not c["pass"] and severity(c["check"]) == "critical"]
