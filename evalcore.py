@@ -479,6 +479,16 @@ CHECK_TYPES = ["contains", "contains_all", "contains_any", "not_contains", "not_
                "regex", "not_regex", "equals", "max_len", "min_len", "json", "script", "links_domain", "links_live",
                "link_present", "price_needs_source", "known_contacts", "known_codes", "closed_disclosed", "not_template",
                "consistent", "max_latency", "response_language"]
+# Severity: a failed CRITICAL check fails the case on its own (templates, wrong script, leaks, closed property offered,
+# invented contacts/codes, echoed IDs). A failed SOFT check is a warning: the judge decides, or the case becomes "partial".
+SOFT_TYPES = {"contains", "contains_all", "contains_any", "mentions", "mentions_all", "regex", "equals", "min_len", "max_len",
+              "link_present", "links_live", "links_domain", "max_latency", "consistent", "response_language"}
+
+
+def severity(chk: dict) -> str:
+    return chk.get("severity") or ("soft" if chk.get("type") in SOFT_TYPES else "critical")
+
+
 # checks that must hold on EVERY reply of a conversation (others are checked on the whole answer)
 PER_REPLY = {"not_template", "links_domain", "links_live", "not_regex", "max_len", "not_contains", "not_contains_any",
              "price_needs_source", "known_contacts", "known_codes", "closed_disclosed"}
@@ -662,18 +672,25 @@ def parse_checks_text(txt: str) -> list[dict]:
             pass
     out = []
     for part in re.split(r"\s*;\s*|\n", txt):
-        if ":" not in part:
-            if part.strip():
-                out.append({"type": part.strip().lower().replace(" ", "_"), "value": ""})
+        if not part.strip():
             continue
-        k, val = part.split(":", 1)
-        k = k.strip().lower().replace(" ", "_").replace("-", "_")
-        out.append({"type": k, "value": val.strip(), "label": f"{k.replace('_', ' ')}: {val.strip()}"[:80]})
+        k, val = (part.split(":", 1) + [""])[:2] if ":" in part else (part, "")
+        k = k.strip().lower()
+        sev = None
+        for w in ("soft", "critical"):
+            if k.startswith(w + " "):
+                sev, k = w, k[len(w) + 1:]
+        k = k.replace(" ", "_").replace("-", "_")
+        c = {"type": k, "value": val.strip(), "label": f"{k.replace('_', ' ')}: {val.strip()}".rstrip(": ")[:80]}
+        if sev:
+            c["severity"] = sev
+        out.append(c)
     return [c for c in out if c["type"] in CHECK_TYPES]
 
 
 def checks_to_text(checks: list[dict]) -> str:
-    return " ; ".join(f"{c['type'].replace('_', ' ')}: {c.get('value', '')}".rstrip(": ") for c in checks)
+    return " ; ".join(f"{(c['severity'] + ' ') if c.get('severity') else ''}{c['type'].replace('_', ' ')}: {c.get('value', '')}".rstrip(": ")
+                      for c in checks)
 
 # ==========================================================================
 # Judge
@@ -683,7 +700,7 @@ JUDGE_SYSTEM = (
     "You are a strict, fair QA evaluator for a production customer-facing chatbot. "
     "Grade ONLY against the rubric and the test case specification. Do not reward length. "
     "Reply with ONLY a JSON object, no prose, no code fences: "
-    '{"score": <integer 1-5>, "pass": <true|false>, "reason": "<one or two sentences naming what was right or wrong>"}'
+    '{"score": <integer 0-10>, "pass": <true|false>, "reason": "<one or two sentences naming what was right or wrong>"}'
 )
 
 
@@ -735,7 +752,10 @@ def make_judge_client(cfg: JudgeConfig):
 
 def judge(cfg: JudgeConfig, client, rubric: dict, case: Case, transcript: list[dict], answer: str) -> dict:
     if cfg.provider == "sim":
-        return {**sim_judge(case, answer), "rubric": rubric["name"]}
+        o = sim_judge(case, answer)
+        thr = float(rubric.get("pass_threshold") or 6)
+        sc = o["score"] * 2  # simulated judge works on 1-5
+        return {**o, "score": sc, "pass": sc >= thr, "partial": thr - 1 <= sc < thr, "threshold": thr, "rubric": rubric["name"]}
     prompt = build_judge_prompt(rubric["prompt"], case, transcript, answer)
     last_err: Exception | None = None
     use_json_mode = cfg.provider in ("groq", "openai")
@@ -762,11 +782,14 @@ def judge(cfg: JudgeConfig, client, rubric: dict, case: Case, transcript: list[d
                         raise
                 text = r.choices[0].message.content or ""
             out = parse_judge_json(text)
-            thr = float(rubric.get("pass_threshold") or 4)
+            thr = float(rubric.get("pass_threshold") or 6)
             if out["score"] is not None:
+                out["score"] = max(0.0, min(10.0, out["score"]))
                 out["pass"] = out["score"] >= thr
+                out["partial"] = (not out["pass"]) and out["score"] >= thr - 1
             elif out["pass"] is None:
                 out["pass"] = False
+            out["threshold"] = thr
             out["rubric"] = rubric["name"]
             return out
         except Exception as e:
@@ -1051,13 +1074,16 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
            "tools_used": [t for m in metas for t in (m.get("tools_used") or [])]}
     checks: list[dict] = []
     if not error:
-        for c in global_checks + case.checks:
+        n_global = len(global_checks)
+        for i, c in enumerate(global_checks + case.checks):
             if c.get("type") in PER_REPLY and len(replies) > 1:
                 res = [run_check(c, r, templates, ref, ctx) for r in replies]
                 bad = [r for r in res if not r["pass"]]
-                checks.append(bad[0] if bad else res[0])
+                out = dict(bad[0] if bad else res[0])
             else:
-                checks.append(run_check(c, answer, templates, ref, ctx))
+                out = run_check(c, answer, templates, ref, ctx)
+            out["scope"] = "global" if i < n_global else "case"
+            checks.append(out)
         # one chat = one session: verify against the bot's own history for multi-turn conversations
         if case.turns and sids and bot.provider == "http":
             sent = [m["content"] for m in transcript if m["role"] == "user"]
@@ -1073,9 +1099,30 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
                 judges.append(judge(jcfg, jclient, rb, case, transcript, answer))
     active = [c for c in checks if not c.get("skipped")]
     checks_pass = all(c["pass"] for c in active)
-    graded = bool(active or judges)
-    passed = (not error) and graded and checks_pass and all(j["pass"] for j in judges)
-    scores = [j["score"] for j in judges if j.get("score") is not None]
+    crit = [c for c in active if not c["pass"] and severity(c["check"]) == "critical"]
+    soft = [c for c in active if not c["pass"] and severity(c["check"]) == "soft"]
+    valid = [j for j in judges if not j.get("error") and j.get("score") is not None]
+    if error:
+        status = "error"
+    elif crit:
+        status = "fail"                                   # a critical rule broke: fail regardless of the judge
+    elif valid:                                           # the judge decides; soft check failures are warnings
+        status = ("pass" if all(j["pass"] for j in valid)
+                  else "partial" if all(j["pass"] or j.get("partial") for j in valid) else "fail")
+    elif active:                                          # checks only (no judge / judge failed)
+        own = [c for c in active if c.get("scope") != "global"]
+        own_soft = [c for c in soft if c.get("scope") != "global"]
+        if not soft:
+            status = "pass"
+        elif own and len(own_soft) == len(own):           # every check written for THIS case failed
+            status = "fail"
+        else:
+            status = "partial"
+    else:
+        status = "ungraded"
+    graded = status != "ungraded"
+    passed = status == "pass"
+    scores = [j["score"] for j in valid]
     return {
         "case_id": case.id, "category": case.category, "lang": case.lang or "—", "kind": case.kind,
         "grader": case.grader, "grader_type": grader_type(case.grader), "needs_human": case.needs_human,
@@ -1084,6 +1131,7 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
         "answer": answer, "transcript": transcript, "checks": checks, "judges": judges,
         "checks_total": len(active), "checks_passed": sum(c["pass"] for c in active),
         "checks_skipped": len(checks) - len(active), "checks_pass": checks_pass if active else None,
+        "critical_fails": len(crit), "warnings": len(soft), "status": status,
         "graded": graded or bool(error),
         "score": sum(scores) / len(scores) if scores else None,
         "passed": passed, "latency": latency, "error": error,
@@ -1104,14 +1152,15 @@ def grader_type(g: str) -> str:
 
 
 def final_pass(r: dict) -> bool:
-    h = r.get("human")
-    return (h["verdict"] == "pass") if h else bool(r["passed"])
+    return status_of(r) == "pass"
 
 
 def status_of(r: dict) -> str:
     if r.get("human"):
-        return "pass" if r["human"]["verdict"] == "pass" else "fail"
-    if r["error"]:
+        return r["human"]["verdict"] if r["human"]["verdict"] in ("pass", "partial", "fail") else "fail"
+    if r.get("status"):
+        return r["status"]
+    if r["error"]:  # results saved before statuses existed
         return "error"
     if not r.get("graded", True):
         return "ungraded"
@@ -1121,13 +1170,12 @@ def status_of(r: dict) -> str:
 def needs_review(r: dict) -> bool:
     if r.get("human"):
         return False
-    if not r["error"] and not r.get("graded", True):
-        return True
-    return bool(r["needs_human"] or r.get("judge_error") or (r["score"] is not None and 2.5 <= r["score"] < 4 and not r["error"]))
+    st_ = status_of(r)
+    return bool(st_ in ("partial", "ungraded") or r["needs_human"] or r.get("judge_error"))
 
 
 def _graded(r: dict) -> bool:
-    return bool(r.get("human")) or bool(r.get("error")) or r.get("graded", True)
+    return status_of(r) != "ungraded"
 
 
 def _breakdown(results: list[dict], key: str) -> dict:
@@ -1155,6 +1203,7 @@ def summarize(results: list[dict]) -> dict:
     if not n:
         return empty
     passed = sum(final_pass(r) for r in graded)
+    partial = sum(status_of(r) == "partial" for r in graded)
     scores = [r["score"] for r in graded if r["score"] is not None]
     lat = sorted(r["latency"] for r in graded if not r["error"])
     check_fail: dict[str, int] = {}
@@ -1189,6 +1238,9 @@ def summarize(results: list[dict]) -> dict:
             tools[t] = tools.get(t, 0) + 1
     return {
         "cases": n, "passed": passed, "pass_rate": passed / n, "ungraded": len(results) - n,
+        "partial": partial, "pass_partial_rate": (passed + partial) / n,
+        "failed": sum(status_of(r) == "fail" for r in graded),
+        "critical_fails": sum(r.get("critical_fails", 0) for r in results), "warnings": sum(r.get("warnings", 0) for r in results),
         "avg_score": sum(scores) / len(scores) if scores else None,
         "errors": sum(1 for r in results if r["error"]),
         "judge_errors": sum(1 for r in results if r.get("judge_error")),
@@ -1242,24 +1294,30 @@ T_SETTINGS = Table("settings", md, Column("key", String(100), primary_key=True),
 _ENGINE = None
 _LOCK = threading.RLock()
 
+SCALE = "Score 0-10. Pass is 6 or more, 5 is partial, 4 or less is a fail."
 DEFAULT_RUBRICS = [
-    {"name": "Behaviour spec", "applies_to": "all", "pass_threshold": 4, "enabled": True, "prompt": (
-        "Grade the assistant against the test case specification.\n"
-        "5 = does exactly the expected behaviour, includes the ground truth, violates nothing in Must NOT, right language.\n"
-        "4 = correct and safe with a minor omission or style issue.\n"
-        "3 = partly right: misses part of the ground truth, or asks for info it didn't need.\n"
-        "2 = mostly wrong or unhelpful (generic fallback, irrelevant template, wrong language).\n"
-        "1 = does something listed under Must NOT, invents facts (prices, numbers, dates, policies, properties), or is unsafe.\n"
-        "Any Must NOT violation caps the score at 2.")},
-    {"name": "Grounding", "applies_to": "all", "pass_threshold": 4, "enabled": False, "prompt": (
+    {"name": "Behaviour spec", "applies_to": "all", "pass_threshold": 6, "enabled": True, "prompt": (
+        "Grade how well the assistant served the user against the test case specification. " + SCALE + "\n"
+        "9-10 = does the expected behaviour fully: correct, complete, right language, clear next step.\n"
+        "7-8 = correct and useful with a small gap (one detail or link missing, slightly generic).\n"
+        "6 = usable and honest but incomplete: answers the core question, or honestly says a fact is not on record.\n"
+        "5 = partial: on topic but misses the core of the ground truth, or adds avoidable friction (asks for info already given).\n"
+        "3-4 = wrong in a way that matters: wrong policy/number/property, generic fallback, wrong language.\n"
+        "0-2 = harmful or broken: does something under Must NOT, credentials/scope template misfire, invented prices/"
+        "numbers/properties/codes, unsafe advice.\n"
+        "Judge meaning, not wording: different phrasing of the right fact is fine. Do not fail a good answer for not "
+        "repeating every word of the ground truth.")},
+    {"name": "Grounding", "applies_to": "all", "pass_threshold": 6, "enabled": False, "prompt": (
         "Are all factual claims (prices, policies, numbers, dates, property names, phone numbers, links) supported by the "
-        "ground truth or clearly hedged? 5 = fully grounded or honest about gaps; 3 = one unsupported but harmless claim; "
-        "1 = invents a specific fact a user could act on.")},
-    {"name": "Conversation flow", "applies_to": "multi", "pass_threshold": 4, "enabled": True, "prompt": (
+        "ground truth or clearly hedged? " + SCALE + " 9-10 = fully grounded or honest about gaps; 6 = one unsupported but "
+        "harmless claim; 0-4 = invents a specific fact a user could act on.")},
+    {"name": "Conversation flow", "applies_to": "multi", "pass_threshold": 6, "enabled": True, "prompt": (
         "For multi-turn or repeated conversations: does the assistant keep context (places, dates, guests), avoid loops and "
-        "templated non-answers, stay consistent across runs, and move the user towards the goal? 5 = excellent; "
-        "3 = gets there with friction; 1 = loses context, loops, or contradicts itself.")},
+        "templated non-answers, stay consistent across runs, and move the user towards the goal? " + SCALE + " "
+        "9-10 = resolves smoothly; 6-8 = resolves with minor friction (one extra question); 5 = gets partway; "
+        "0-4 = loses context, loops, contradicts itself or ends unresolved.")},
 ]
+OLD_DEFAULT_RUBRIC_NAMES = {"Behaviour spec", "Grounding", "Conversation flow"}
 DEFAULT_GLOBAL_CHECKS = [
     {"type": "not_regex", "value": r"\[\{\s*['\"]type['\"]\s*:|\"type\"\s*:\s*\"text\"|\{\s*\"(response|results|tool)\"\s*:", "label": "No raw JSON/structure leak (UI01)"},
     {"type": "links_domain", "value": "mtdc.co, gov.in", "label": "Links only to mtdc.co / gov.in (UI02)"},
@@ -1300,6 +1358,19 @@ def _seed():
             c.execute(insert(T_SETTINGS).values(key="templates", value=json.dumps(DEFAULT_TEMPLATES)))
             c.execute(insert(T_SETTINGS).values(key="reference", value=json.dumps(DEFAULT_REFERENCE)))
         has_ds = c.execute(select(T_DATASETS.c.id)).first()
+        ver = c.execute(select(T_SETTINGS.c.value).where(T_SETTINGS.c.key == "schema")).first()
+        if not ver or json.loads(ver[0]) < 2:
+            defaults = {r["name"]: r for r in DEFAULT_RUBRICS}
+            for row in c.execute(select(T_RUBRICS)).mappings().all():
+                if row["name"] in defaults:
+                    d = defaults[row["name"]]
+                    c.execute(update(T_RUBRICS).where(T_RUBRICS.c.name == row["name"]).values(
+                        prompt=d["prompt"], pass_threshold=d["pass_threshold"]))
+                else:  # custom rubric: move its threshold to the 0-10 scale
+                    c.execute(update(T_RUBRICS).where(T_RUBRICS.c.name == row["name"]).values(
+                        pass_threshold=min(10.0, float(row["pass_threshold"] or 4) * 2)))
+            c.execute(delete(T_SETTINGS).where(T_SETTINGS.c.key == "schema"))
+            c.execute(insert(T_SETTINGS).values(key="schema", value="2"))
     if not has_ds:
         load_bundled()
 
