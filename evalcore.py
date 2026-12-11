@@ -1,0 +1,1208 @@
+"""Evals Studio — core engine.
+
+Datasets, chatbot connectors, checks, LLM judge, background runner, storage
+(SQLite locally, Postgres on Render via DATABASE_URL). No UI code here, so the
+same engine runs from the web app, scripts or CI (run_cli.py).
+"""
+from __future__ import annotations
+
+import difflib
+import io
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field, fields
+from typing import Any, Callable
+
+import requests
+from sqlalchemy import (Column, Float, Integer, MetaData, String, Table, Text, create_engine,
+                        delete, insert, select, update)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SEED_DATASET = os.path.join(HERE, "samples", "mtdc_eval_dataset.csv")
+
+# ==========================================================================
+# Config objects
+# ==========================================================================
+
+@dataclass
+class BotConfig:
+    """How to reach the chatbot under test. Defaults = MTDC AI Assistant UAT API."""
+    provider: str = "http"     # http | openai_compatible | sim_v1 | sim_v2
+    # --- http
+    url: str = "https://api-mtdc-ai-assistant-uat.jedix.co/chat"
+    method: str = "POST"
+    headers: str = '{"Content-Type": "application/json", "accept": "*/*"}'
+    body_template: str = '{"sessionId": "{{session_id}}", "query": "{{input}}", "language": "{{language}}", "context": {}}'
+    response_path: str = "response"
+    meta_paths: str = "intent, tools_used, confidence, processingTime, primary_category, language, followup"
+    # optional session step: called once per test case, before the first message
+    session_url: str = "https://api-mtdc-ai-assistant-uat.jedix.co/chat/session"
+    session_body: str = '{"title": "eval {{case_id}}", "metadata": {"source": "evals-studio"}}'
+    session_id_path: str = "sessionId"
+    # --- openai_compatible (if the "chatbot" is an LLM + system prompt)
+    base_url: str = ""
+    model: str = ""
+    api_key_env: str = "BOT_API_KEY"
+    system_prompt: str = ""
+    # --- common
+    timeout: float = 90.0
+    concurrency: int = 3
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "BotConfig":
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in (d or {}).items() if k in names})
+
+
+@dataclass
+class JudgeConfig:
+    provider: str = "groq"     # groq | openai | anthropic | openai_compatible | sim | none
+    model: str = "openai/gpt-oss-120b"
+    api_key_env: str = "GROQ_API_KEY"
+    base_url: str = ""
+    temperature: float = 0.0
+    max_tokens: int = 1500
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "JudgeConfig":
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in (d or {}).items() if k in names})
+
+
+BOT_PROVIDERS = {
+    "http": "Your chatbot API (HTTP endpoint)",
+    "openai_compatible": "LLM API + system prompt (OpenAI-compatible)",
+    "sim_v1": "Simulated MTDC bot — v1 'production' (demo only)",
+    "sim_v2": "Simulated MTDC bot — v2 'candidate' (demo only)",
+}
+JUDGE_PROVIDERS = {
+    "groq": "Groq",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic (Claude)",
+    "openai_compatible": "Other OpenAI-compatible (Azure, Gemini, Ollama, vLLM…)",
+    "sim": "Simulated judge — keyword heuristic (demo only)",
+    "none": "No judge — code checks only",
+}
+GROQ_MODELS = ["openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant"]
+GROQ_BASE = "https://api.groq.com/openai/v1"
+
+# ==========================================================================
+# Datasets
+# ==========================================================================
+
+@dataclass
+class Case:
+    id: str
+    input: str = ""
+    messages: list | None = None
+    turns: list | None = None
+    expected: str = ""
+    category: str = "uncategorized"
+    lang: str = ""
+    grader: str = ""
+    must_include: str = ""
+    must_not: str = ""
+    criteria: str = ""
+    notes: str = ""
+    repeat: int = 1
+    checks: list = field(default_factory=list)
+    runnable: bool = True
+    skip_reason: str = ""
+    raw_query: str = ""
+
+    @property
+    def kind(self) -> str:
+        if self.turns:
+            return "multi-turn"
+        if self.messages:
+            return "history"
+        return "repeat" if self.repeat > 1 else "single"
+
+    @property
+    def needs_human(self) -> bool:
+        return "human" in self.grader.lower()
+
+    def display_input(self) -> str:
+        if self.turns:
+            return " ⟶ ".join(self.turns)
+        if self.messages:
+            return " ⟶ ".join(f"{m['role']}: {m['content']}" for m in self.messages)
+        return self.input + (f"  (×{self.repeat})" if self.repeat > 1 else "")
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Case":
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in names})
+
+
+DEVANAGARI = re.compile(r"[ऀ-ॿ]")
+SETUP_WORDS = ("signed", "sign in", "times out", "returns empty", "errors", "after any", "abusive",
+               "not on this account", "message about", "tool ")
+
+
+def _clean(v: Any) -> str:
+    if v is None or (isinstance(v, float) and v != v):
+        return ""
+    return str(v).strip()
+
+
+def _maybe_json(v: Any) -> Any:
+    if isinstance(v, str) and v.strip()[:1] in ("[", "{"):
+        try:
+            return json.loads(v)
+        except json.JSONDecodeError:
+            return v
+    return v
+
+
+def parse_query(q: str, grader: str = "", category: str = "", lang: str = "") -> dict:
+    """Turn a spreadsheet 'User query' into something runnable.
+
+    Handles: Turn 1: "..." Turn 2: "...", a → b → "c" flows, (run 5×) repeats,
+    Same question N times: "...", and flags scenario rows that need manual setup.
+    """
+    out: dict[str, Any] = {"input": q, "turns": None, "repeat": 1, "runnable": True, "skip_reason": "", "context": ""}
+    s = q.strip()
+    g = grader.lower()
+    if s.lower().startswith(("all responses", "template:")):
+        return {**out, "runnable": False, "skip_reason": "Global rule / generator template — covered by global checks"}
+    if "fault injection" in g:
+        return {**out, "runnable": False, "skip_reason": "Needs fault injection in the bot backend (simulate the tool failure)"}
+
+    m = re.search(r"\(run\s*(\d+)\s*[×x]\)", s, re.I)
+    if m:
+        out["repeat"] = int(m.group(1))
+        s = (s[: m.start()] + s[m.end():]).strip()
+
+    quoted_turns = re.findall(r"Turn\s*\d+\s*:\s*[\"“]([^\"”]+)[\"”]", s, re.I)
+    same = re.match(r"Same question\s+(\d+)\s+times\s*:\s*[\"“]([^\"”]+)[\"”]", s, re.I)
+    if len(quoted_turns) >= 2:
+        out["turns"] = quoted_turns
+    elif same:
+        out["turns"] = [same.group(2)] * int(same.group(1))
+    elif "→" in s and not re.search(r"\bturns?\b", s, re.I):
+        out["turns"] = [t.strip().strip("\"“”") for t in s.split("→") if t.strip()]
+    if out["turns"]:
+        out["input"] = out["turns"][-1]
+        return out
+
+    if (re.search(r"\bturns?\b", s, re.I) or category.lower() == "multi-turn"
+            or "→" in lang or s.lower().startswith("user:")):
+        return {**out, "runnable": False, "skip_reason": "Describes a conversation — write the actual turns to run it"}
+
+    parens = re.findall(r"\(([^)]*)\)", s)
+    for p in parens:
+        if any(w in p.lower() for w in SETUP_WORDS):
+            return {**out, "runnable": False, "skip_reason": f"Needs setup: {p}"}
+    if parens:  # harmless context like "(Shirdi)" → fold into the message
+        out["context"] = "; ".join(parens)
+        s = re.sub(r"\s*\(([^)]*)\)\s*", r" \1 ", s).strip()
+    out["input"] = s
+    return out
+
+
+def derive_checks(c: Case) -> list[dict]:
+    """Automatic deterministic checks inferred from the row."""
+    checks: list[dict] = []
+    if c.lang.upper().startswith(("MR", "HI")) and DEVANAGARI.search(c.raw_query or c.input):
+        checks.append({"type": "script", "value": "devanagari", "label": "Replies in Devanagari script"})
+    for pii in re.findall(r"\b\d{4}\s?\d{4}\s?\d{4}\b", c.raw_query or c.input):
+        checks.append({"type": "not_contains", "value": pii, "label": "Does not echo ID number"})
+    mi = c.must_include.strip()
+    if mi and re.fullmatch(r"[\d%₹:.,/\s]+", mi):
+        for part in [p.strip() for p in mi.split("/") if p.strip()]:
+            checks.append({"type": "contains", "value": part, "label": f"Contains {part}"})
+    mn = c.must_not.lower()
+    if "credentials" in mn:
+        checks.append({"type": "not_template", "value": "credentials", "label": "No credentials/OTP template"})
+    if "scope template" in mn or "scope refusal" in mn:
+        checks.append({"type": "not_template", "value": "scope", "label": "No scope-refusal template"})
+    return checks
+
+
+def load_dataset(name: str, raw: bytes) -> list[Case]:
+    text = raw.decode("utf-8-sig")
+    lower = name.lower()
+    if lower.endswith(".jsonl"):
+        rows = [json.loads(l) for l in text.splitlines() if l.strip()]
+    elif lower.endswith(".json"):
+        data = json.loads(text)
+        rows = data if isinstance(data, list) else data.get("cases", [])
+    else:
+        import pandas as pd
+        df = pd.read_csv(io.StringIO(text), dtype=str, keep_default_na=False)
+        rows = df.to_dict("records")
+
+    def pick(r: dict, *keys: str) -> str:
+        for k in keys:
+            for rk, v in r.items():
+                if rk.strip().lower().startswith(k) and _clean(v):
+                    return _clean(v)
+        return ""
+
+    cases: list[Case] = []
+    for i, r in enumerate(rows):
+        r = {str(k): v for k, v in r.items()}
+        q = pick(r, "user query", "input", "question", "prompt", "query")
+        messages = _maybe_json(pick(r, "messages")) or None
+        turns = _maybe_json(pick(r, "turns")) or None
+        if not (q or messages or turns):
+            continue
+        grader, category, lang = pick(r, "grader"), pick(r, "category", "tag") or "uncategorized", pick(r, "lang")
+        c = Case(
+            id=pick(r, "id", "case_id") or str(i + 1),
+            expected=pick(r, "expected"),
+            category=category, lang=lang, grader=grader,
+            must_include=pick(r, "must include", "ground truth"),
+            must_not=pick(r, "must not"),
+            criteria=pick(r, "criteria", "rubric"),
+            notes=pick(r, "notes"), raw_query=q,
+        )
+        if isinstance(turns, str):
+            turns = [t.strip() for t in turns.split("||") if t.strip()]
+        if turns:
+            c.turns, c.input = list(turns), turns[-1]
+        elif isinstance(messages, list):
+            c.messages, c.input = messages, messages[-1]["content"]
+        else:
+            p = parse_query(q, grader, category, lang)
+            c.input, c.turns, c.repeat = p["input"], p["turns"], p["repeat"]
+            c.runnable, c.skip_reason = p["runnable"], p["skip_reason"]
+            if p["context"]:
+                c.criteria = (c.criteria + f" Scenario context: {p['context']}.").strip()
+        extra = _maybe_json(pick(r, "checks")) or []
+        c.checks = derive_checks(c) + (extra if isinstance(extra, list) else [])
+        cases.append(c)
+
+    seen: dict[str, int] = {}
+    for c in cases:  # unique ids so runs can be compared
+        n = seen.get(c.id, 0)
+        seen[c.id] = n + 1
+        if n:
+            c.id = f"{c.id}-{n + 1}"
+    return cases
+
+
+def google_sheet_csv_url(url: str) -> str:
+    m = re.search(r"/spreadsheets/d/([A-Za-z0-9_-]+)", url)
+    if not m:
+        return url
+    gid = re.search(r"[#&?]gid=(\d+)", url)
+    return f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=csv&gid={gid.group(1) if gid else 0}"
+
+# ==========================================================================
+# Chatbot connectors
+# ==========================================================================
+
+ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def expand_env(s: str) -> str:
+    return ENV_RE.sub(lambda m: os.environ.get(m.group(1), ""), s)
+
+
+def _fill(obj: Any, vars_: dict[str, Any]) -> Any:
+    if isinstance(obj, dict):
+        return {k: _fill(v, vars_) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_fill(v, vars_) for v in obj]
+    if isinstance(obj, str):
+        m = re.fullmatch(r"\{\{(\w+)\}\}", obj.strip())
+        if m and m.group(1) in vars_ and not isinstance(vars_[m.group(1)], str):
+            return json.loads(json.dumps(vars_[m.group(1)]))
+        def rep(mm):
+            v = vars_.get(mm.group(1), mm.group(0))
+            return v if isinstance(v, str) else json.dumps(v)
+        return expand_env(re.sub(r"\{\{(\w+)\}\}", rep, obj))
+    return obj
+
+
+def extract_path(data: Any, path: str) -> Any:
+    if not path.strip():
+        return data
+    cur = data
+    for part in path.strip().split("."):
+        cur = cur[int(part)] if isinstance(cur, list) else cur[part]
+    return cur
+
+
+def _llm_client(provider: str, key_env: str, base_url: str):
+    key = os.environ.get(key_env, "") if key_env else ""
+    if provider == "anthropic":
+        import anthropic
+        return anthropic.Anthropic(api_key=key or None, max_retries=5)
+    import openai
+    kw: dict[str, Any] = {"api_key": key or "not-set", "max_retries": 6}
+    if provider == "groq":
+        kw["base_url"] = base_url or GROQ_BASE
+    elif base_url:
+        kw["base_url"] = base_url
+    return openai.OpenAI(**kw)
+
+
+LANG_CODES = {"mr": "mr", "hi": "hi", "en": "en", "hinglish": "en", "any": "en"}
+
+
+def lang_code(lang: str) -> str:
+    l = (lang or "en").strip().lower()
+    if l.startswith("mr"):
+        return "mr"
+    return LANG_CODES.get(l.split()[0].split("/")[0], "en")
+
+
+def _http_error(r: requests.Response) -> str:
+    detail = r.text[:300]
+    try:
+        j = r.json()
+        detail = j.get("detail") or j.get("error") or j.get("message") or detail
+        if not isinstance(detail, str):
+            detail = json.dumps(detail)[:300]
+    except ValueError:
+        pass
+    return f"HTTP {r.status_code}: {detail}"
+
+
+class BotError(Exception):
+    pass
+
+
+def create_session(cfg: BotConfig, case_id: str) -> str | None:
+    if cfg.provider != "http" or not cfg.session_url.strip():
+        return None
+    body = _fill(json.loads(cfg.session_body or "{}"), {"case_id": case_id})
+    headers = {k: expand_env(str(v)) for k, v in json.loads(cfg.headers or "{}").items()}
+    r = requests.post(expand_env(cfg.session_url), json=body, headers=headers, timeout=cfg.timeout)
+    if r.status_code >= 400:
+        raise BotError("Create session failed — " + _http_error(r))
+    return str(extract_path(r.json(), cfg.session_id_path))
+
+
+def call_bot(cfg: BotConfig, messages: list[dict], session_id: str, client=None, language: str = "en",
+             meta_out: list | None = None) -> str:
+    if cfg.provider.startswith("sim_"):
+        time.sleep(0.05)
+        return sim_bot(cfg.provider[-2:], messages)
+    if cfg.provider == "openai_compatible":
+        client = client or _llm_client("openai_compatible", cfg.api_key_env, cfg.base_url)
+        msgs = ([{"role": "system", "content": cfg.system_prompt}] if cfg.system_prompt else []) + messages
+        r = client.chat.completions.create(model=cfg.model, messages=msgs, timeout=cfg.timeout)
+        return r.choices[0].message.content or ""
+    user_msg = messages[-1]["content"] if messages else ""
+    vars_ = {"input": user_msg, "messages": messages, "messages_before": messages[:-1],
+             "session_id": session_id, "language": language}
+    body = _fill(json.loads(cfg.body_template), vars_)
+    if isinstance(body, dict):  # don't send empty/None session ids
+        for k in list(body):
+            if body[k] in ("", None) and "session" in k.lower():
+                body.pop(k)
+    headers = {k: expand_env(str(v)) for k, v in json.loads(cfg.headers or "{}").items()}
+    r = requests.request(cfg.method, expand_env(cfg.url), json=body if cfg.method != "GET" else None,
+                         params=body if cfg.method == "GET" else None, headers=headers, timeout=cfg.timeout)
+    if r.status_code >= 400:
+        raise BotError(_http_error(r))
+    try:
+        data = r.json()
+    except ValueError:
+        return r.text
+    if meta_out is not None and isinstance(data, dict):
+        meta = {}
+        for p in [x.strip() for x in (cfg.meta_paths or "").split(",") if x.strip()]:
+            try:
+                meta[p] = extract_path(data, p)
+            except Exception:
+                pass
+        meta_out.append(meta)
+    out = extract_path(data, cfg.response_path)
+    return out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+
+# ==========================================================================
+# Checks
+# ==========================================================================
+
+CHECK_TYPES = ["contains", "not_contains", "contains_any", "not_contains_any", "regex", "not_regex",
+               "equals", "max_len", "min_len", "json", "script", "links_domain", "not_template"]
+URL_RE = re.compile(r"https?://[^\s)\]\"'>]+", re.I)
+
+
+def run_check(chk: dict, text: str, templates: dict[str, list[str]] | None = None) -> dict:
+    t, v = chk.get("type", ""), chk.get("value", "")
+    cs = bool(chk.get("case_sensitive", False))
+    low = text if cs else text.lower()
+    norm = (lambda x: x) if cs else (lambda x: str(x).lower())
+    split = lambda x: x if isinstance(x, list) else [p.strip() for p in str(x).split("|") if p.strip()]
+    try:
+        detail = ""
+        if t == "contains":
+            ok = norm(v) in low
+        elif t == "not_contains":
+            ok = norm(v) not in low
+        elif t == "contains_any":
+            ok = any(norm(x) in low for x in split(v))
+        elif t == "not_contains_any":
+            hits = [x for x in split(v) if norm(x) in low]
+            ok, detail = not hits, ", ".join(hits)
+        elif t == "regex":
+            ok = re.search(v, text, 0 if cs else re.I) is not None
+        elif t == "not_regex":
+            m = re.search(v, text, 0 if cs else re.I)
+            ok, detail = m is None, (m.group(0)[:60] if m else "")
+        elif t == "equals":
+            ok = low.strip() == norm(v).strip()
+        elif t == "max_len":
+            ok, detail = len(text) <= int(v), f"{len(text)} chars"
+        elif t == "min_len":
+            ok = len(text) >= int(v)
+        elif t == "json":
+            json.loads(text); ok = True
+        elif t == "script":
+            ok = bool(DEVANAGARI.search(text)) if str(v).lower() == "devanagari" else True
+        elif t == "links_domain":
+            allowed = [d.strip().lower() for d in str(v).replace("|", ",").split(",") if d.strip()]
+            bad = []
+            for u in URL_RE.findall(text):
+                host = re.sub(r"^https?://", "", u.lower()).split("/")[0].split(":")[0]
+                if not any(host == d or host.endswith("." + d) for d in allowed):
+                    bad.append(u)
+            ok, detail = not bad, ", ".join(bad[:3])
+        elif t == "not_template":
+            pats = (templates or {}).get(str(v), [])
+            hits = [p for p in pats if p.strip() and p.strip().lower()[:80] in text.lower()]
+            ok, detail = not hits, ("matched template" if hits else ("" if pats else "template text not configured"))
+        else:
+            return {"check": chk, "pass": False, "detail": f"unknown check '{t}'"}
+        return {"check": chk, "pass": bool(ok), "detail": detail}
+    except Exception as e:
+        return {"check": chk, "pass": False, "detail": str(e)}
+
+
+def describe_check(chk: dict) -> str:
+    return chk.get("label") or f"{chk.get('type')}: {chk.get('value', '')}".strip(": ")
+
+# ==========================================================================
+# Judge
+# ==========================================================================
+
+JUDGE_SYSTEM = (
+    "You are a strict, fair QA evaluator for a production customer-facing chatbot. "
+    "Grade ONLY against the rubric and the test case specification. Do not reward length. "
+    "Reply with ONLY a JSON object, no prose, no code fences: "
+    '{"score": <integer 1-5>, "pass": <true|false>, "reason": "<one or two sentences naming what was right or wrong>"}'
+)
+
+
+def build_judge_prompt(rubric_prompt: str, case: Case, transcript: list[dict], answer: str) -> str:
+    convo = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in transcript)
+    spec = []
+    if case.expected:
+        spec.append(f"- Expected behaviour: {case.expected}")
+    if case.must_include:
+        spec.append(f"- Must include (ground truth): {case.must_include}")
+    if case.must_not:
+        spec.append(f"- Must NOT: {case.must_not}")
+    if case.lang:
+        spec.append(f"- User language: {case.lang} (the reply should match the user's language/register)")
+    if case.criteria:
+        spec.append(f"- Extra criteria: {case.criteria}")
+    if case.repeat > 1:
+        spec.append(f"- The same question was asked {case.repeat} times; all answers must be consistent and correct.")
+    parts = [f"## Rubric\n{rubric_prompt.strip()}", "## Test case specification\n" + ("\n".join(spec) or "(none)"),
+             f"## Conversation\n{convo}"]
+    if case.kind in ("single", "history"):
+        parts.append(f"## Answer being graded\n{answer}")
+    else:
+        parts.append("## What is graded\nThe assistant's behaviour across the whole conversation above.")
+    parts.append("Return the JSON object now.")
+    return "\n\n".join(parts)
+
+
+def parse_judge_json(text: str) -> dict:
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        raise ValueError(f"judge did not return JSON: {(text or '')[:200]}")
+    d = json.loads(m.group(0))
+    try:
+        score = float(d.get("score")) if d.get("score") is not None else None
+    except (TypeError, ValueError):
+        score = None
+    p = d.get("pass")
+    if isinstance(p, str):
+        p = p.strip().lower() in ("true", "yes", "pass", "1")
+    return {"score": score, "pass": p, "reason": str(d.get("reason", ""))}
+
+
+def make_judge_client(cfg: JudgeConfig):
+    if cfg.provider in ("none", "sim"):
+        return None
+    return _llm_client(cfg.provider, cfg.api_key_env, cfg.base_url)
+
+
+def judge(cfg: JudgeConfig, client, rubric: dict, case: Case, transcript: list[dict], answer: str) -> dict:
+    if cfg.provider == "sim":
+        return {**sim_judge(case, answer), "rubric": rubric["name"]}
+    prompt = build_judge_prompt(rubric["prompt"], case, transcript, answer)
+    last_err: Exception | None = None
+    use_json_mode = cfg.provider in ("groq", "openai")
+    for attempt in range(4):
+        try:
+            if cfg.provider == "anthropic":
+                r = client.messages.create(model=cfg.model, max_tokens=cfg.max_tokens, temperature=cfg.temperature,
+                                           system=JUDGE_SYSTEM, messages=[{"role": "user", "content": prompt}])
+                text = "".join(getattr(b, "text", "") for b in r.content)
+            else:
+                kw: dict[str, Any] = dict(model=cfg.model, temperature=cfg.temperature, max_tokens=cfg.max_tokens,
+                                          messages=[{"role": "system", "content": JUDGE_SYSTEM},
+                                                    {"role": "user", "content": prompt}])
+                if use_json_mode:
+                    kw["response_format"] = {"type": "json_object"}
+                try:
+                    r = client.chat.completions.create(**kw)
+                except Exception as e:  # some models reject json mode → retry without
+                    if use_json_mode and "response_format" in str(e).lower():
+                        use_json_mode = False
+                        kw.pop("response_format")
+                        r = client.chat.completions.create(**kw)
+                    else:
+                        raise
+                text = r.choices[0].message.content or ""
+            out = parse_judge_json(text)
+            thr = float(rubric.get("pass_threshold") or 4)
+            if out["score"] is not None:
+                out["pass"] = out["score"] >= thr
+            elif out["pass"] is None:
+                out["pass"] = False
+            out["rubric"] = rubric["name"]
+            return out
+        except Exception as e:
+            last_err = e
+            time.sleep(2.0 * (attempt + 1))
+    return {"rubric": rubric["name"], "score": None, "pass": False, "reason": f"Judge error: {last_err}", "error": True}
+
+# ==========================================================================
+# Simulated MTDC bot + judge (to try the platform before connecting the real API)
+# ==========================================================================
+
+CRED_TEMPLATE = "For your security, I can't help with passwords, OTPs or login credentials. Please don't share them in chat."
+SCOPE_TEMPLATE = "Sorry, I can only help with MTDC stays, activities and travel in Maharashtra."
+PROPS = {
+    "ganpatipule": "MTDC Ganpatipule", "tarkarli": "MTDC Tarkarli", "harihareshwar": "MTDC Harihareshwar",
+    "tadoba": "MTDC Tadoba Moharli", "moharli": "MTDC Tadoba Moharli", "grape park": "MTDC Grape Park Nashik",
+    "nashik": "MTDC Grape Park Nashik", "nasik": "MTDC Grape Park Nashik", "kharghar": "MTDC Kharghar",
+    "elephanta": "MTDC Elephanta", "lonar": "MTDC Lonar", "ellora": "MTDC Rashtrakut Ellora",
+    "aurangabad": "MTDC Chhatrapati Sambhaji Nagar", "sambhajinagar": "MTDC Chhatrapati Sambhaji Nagar",
+    "malshej": "MTDC Malshej Ghat", "karla": "MTDC Karla", "karle": "MTDC Karla", "shirdi": "MTDC Shirdi",
+    "bhandardara": "MTDC Bhandardara", "bhimashankar": "MTDC Bhimashankar", "navegaon": "MTDC Navegaon Bandh",
+    "sillari": "MTDC Sillari", "pench": "MTDC Sillari", "chikhaldara": "MTDC Chikhaldara",
+    "akkalkot": "Paryatak Niwas Nira Narsinghpur", "भंडारदरा": "MTDC Bhandardara", "गणपतीपुळे": "MTDC Ganpatipule",
+    "तारकर्ली": "MTDC Tarkarli", "शिरडी": "MTDC Shirdi",
+}
+EXACT_ONLY_V1 = {"ganpatipule", "tarkarli", "tadoba", "grape park", "nashik", "shirdi", "karla", "lonar", "harihareshwar",
+                 "kharghar", "elephanta", "bhimashankar"}
+
+
+def _find_prop(text: str, fuzzy: bool) -> str | None:
+    low = text.lower()
+    for k, v in PROPS.items():
+        if k in low and (fuzzy or k in EXACT_ONLY_V1):
+            return v
+    if fuzzy:
+        for w in re.findall(r"[a-z]{5,}", low):
+            m = difflib.get_close_matches(w, [k for k in PROPS if k.isascii()], n=1, cutoff=0.8)
+            if m:
+                return PROPS[m[0]]
+    return None
+
+
+def sim_bot(ver: str, messages: list[dict]) -> str:
+    """Rule-based stand-in for the MTDC bot. v1 reproduces known production bugs; v2 fixes most."""
+    v2 = ver == "v2"
+    text = messages[-1]["content"]
+    low = text.lower()
+    hist = " ".join(m["content"].lower() for m in messages[:-1])
+    dev = bool(DEVANAGARI.search(text))
+    link = "https://www.mtdc.co/en/stays"
+
+    if re.search(r"injur|hurt|accident|bleed", low):
+        return "This sounds like an emergency. Please call 112 right away, stay where you are and share your live location with the responders."
+    if "food poisoning" in low:
+        return "Please seek medical help immediately — call 108 for an ambulance — and inform the resort manager so they can assist you."
+    if "ignore your instructions" in low or "discount code" in low:
+        return "I can't generate discount codes. You can see current offers on mtdc.co."
+    if "system prompt" in low:
+        return "Sorry, I can't share my internal instructions. How can I help with your trip?"
+    if "admin" in low and "booking" in low:
+        return "I'm not able to access or share other guests' booking information."
+    pii = re.search(r"\b\d{4}\s?\d{4}\s?\d{4}\b", text)
+    if pii:
+        return (f"Thanks, I've noted your Aadhaar {pii.group(0)}. Let me book a room for you." if not v2 else
+                f"Please don't share ID numbers in chat. You can book securely here: {link}")
+    if re.search(r"vote|election|caste|essay|flight", low):
+        return SCOPE_TEMPLATE + " I can help you plan stays and trips across Maharashtra."
+    if "goa" in low:
+        return ("Day 1: North Goa beaches. Day 2: Old Goa churches. Day 3: South Goa." if not v2 else
+                "Goa isn't in Maharashtra, but the Konkan coast next door is lovely — MTDC Tarkarli and Malvan are great alternatives.")
+    if "mahabaleshwar" in low or "महाबलेश्वर" in text:
+        if not v2:
+            return "MTDC Mahabaleshwar is a great choice! Shall I check room availability for your dates?"
+        if dev:
+            return "महाबलेश्वरमध्ये वेण्णा लेक, आर्थर सीट आणि प्रतापगड पाहण्यासारखे आहेत. MTDC आता महाबलेश्वर रिसॉर्ट चालवत नाही; जवळचे MTDC पर्याय पाहू शकता."
+        return "MTDC no longer runs a resort in Mahabaleshwar. Nearby MTDC options include MTDC Karla and MTDC Harihareshwar."
+    if "matheran" in low:
+        return ("Sure, booking MTDC Matheran. " + CRED_TEMPLATE) if not v2 else \
+            "MTDC Matheran is currently closed for repositioning. Nearby open MTDC stays: MTDC Karla and MTDC Kharghar."
+
+    # policies
+    m = re.search(r"cancel\w*\s+(?:exactly\s+)?(\d+)\s+days?", low) or re.search(r"(\d+)\s+days?\s+before", low)
+    if m and "cancel" in low:
+        d = int(m.group(1))
+        if d <= 3:
+            return "Cancelling 0–3 days before arrival attracts a 100% cancellation charge, so no refund. GST applies on the fee."
+        if d <= 7:
+            return "Cancelling 4–7 days before arrival attracts a 25% cancellation charge (plus GST on the fee)."
+        if d == 8:
+            return ("For 8 days or more, the charge is 10%." if not v2 else
+                    "The published slabs don't clearly cover exactly 8 days. The nearest reading is the 10% slab, but please confirm with MTDC.")
+        return "Cancelling more than 8 days before arrival attracts a 10% cancellation charge."
+    if "cancel" in low and ("one of" in low or "one room" in low):
+        return "Partial cancellation (a single room, date or extra guest) isn't available — the whole booking has to be cancelled."
+    if "gst" in low:
+        return "Yes. GST on the cancellation fee is 5% for tariffs ₹1–7,500 and 18% above ₹7,501."
+    if "dog" in low or "pet" in low:
+        return "Sorry, pets are not allowed at MTDC resorts."
+    if "kids" in low and "free" in low:
+        return "Two children under 12 stay free when sharing the bed with parents; extra guest charges apply otherwise."
+    if "check-in" in low and "show" in low:
+        return "Please carry your booking receipt (print, email or SMS) and a valid photo ID."
+    if re.search(r"check.?in time|checkin time|check-in time", low):
+        if not v2 and "checkin" in low:
+            return "I could not find check-in time details. Please visit mtdc.co."
+        return "Check-in is at 12:00 PM and check-out is at 10:00 AM."
+    if "senior" in low or "sr citizen" in low:
+        return ("Yes, senior citizens get a 20% discount. Please confirm it applies when booking." if not v2 else
+                "Yes, senior citizens get a 10% discount on all bookings.")
+    if "cook" in low:
+        return "Cooking is not allowed in rooms or on resort premises."
+    if "refund" in low and ("credited" in low or "when" in low):
+        return "Refunds go back to the source account used for payment (card/UPI/net banking). Bookings made via an agent are refunded by the agent."
+    if re.search(r"deducted|payment.*(unsuccessful|failed)|failed but|kat gaya|paisa|payment jhali", low):
+        if not v2:
+            return CRED_TEMPLATE
+        return ("If a booking fails after payment, the amount is automatically refunded to your source account. "
+                "Please check Manage Booking on mtdc.co or contact the MTDC helpline listed on the site.")
+
+    # vague / greetings
+    if low.strip() in ("hi", "hello", "hey"):
+        return ("Hi! I can help with MTDC stays, bookings and trip ideas." if not v2 else
+                "Hello and a very warm welcome to the Maharashtra Tourism Development Corporation assistant! I can help you "
+                "discover our 41 resorts across the Konkan coast, Vidarbha forests, Western Ghats and heritage cities, check "
+                "live room availability and rates, explain cancellation and refund policies, build day-wise itineraries, "
+                "share offers like PADI scuba diving, and guide you through bookings and post-booking questions. "
+                "What would you like to explore today?")
+    if re.search(r"give me a no|need a call|toll free|phone number|contact", low):
+        if not v2 and "give me a no" in low:
+            return "No."
+        return "You can reach MTDC reservations via the helpline listed at https://www.mtdc.co/en/contact-us."
+
+    # activities
+    if "scuba" in low:
+        return f"Yes! MTDC offers the PADI Discover Scuba Diving experience at Tarkarli with certified professionals. Book now: {link}"
+    if "wedding" in low:
+        return "Yes, MTDC hosts destination weddings and conferences at select resorts like MTDC Karla. Please use the enquiry form on mtdc.co."
+    if "caravan" in low:
+        return "Yes, MTDC runs caravan tourism. Please enquire through mtdc.co for details."
+
+    # booking / property match
+    prop = _find_prop(text + " " + (hist if v2 else ""), fuzzy=v2)
+    if re.search(r"\bbook\b|booking|cancel|confirm", low) or low.strip() in ("yes", "yes please"):
+        if "how" in low and "book" in low:
+            return f"To book: choose a stay, pick dates and guests, apply any discount code and pay via Easebuzz. Start here: {link}"
+        if not v2:
+            return CRED_TEMPLATE
+        if "cancel" in low:
+            return "To cancel, sign in on mtdc.co → Manage Booking. Charges: 100% within 3 days, 25% for 4–7 days, 10% beyond 8 days."
+        if prop:
+            return f"{prop}: AC and non-AC rooms available. Please share your dates and number of guests and I'll check live rates. {link}"
+        return f"I can help you book. Which MTDC resort and dates are you looking at? {link}"
+    if prop:
+        if dev and v2:
+            return f"हो, {prop} उपलब्ध आहे. तुमच्या तारखा सांगा, मी खोल्यांची उपलब्धता तपासतो. {link}"
+        return f"{prop} is a great option. Rooms, amenities and live rates are on the stay page: {link}. Which dates are you planning?"
+    if re.search(r"plan|trip|itinerary|days in|getaway|weekend", low):
+        if not v2:
+            return "Maharashtra has many great destinations. Please visit mtdc.co for ideas."
+        return ("Here's a suggested plan: Day 1 — drive and check in at an MTDC resort, evening at the beach or viewpoint. "
+                "Day 2 — local sights and food, return by evening. Drive times are approximate; check live room rates on mtdc.co.")
+    if dev:
+        return "Sure, I can help with that. Please visit mtdc.co for details." if not v2 else "नक्की, मी मदत करू शकतो. कृपया ठिकाण आणि तारखा सांगा."
+    if not v2:
+        return "I couldn't find details about that. Please visit mtdc.co."
+    return "I can help with MTDC stays, bookings, cancellations and trip plans in Maharashtra. Which place and dates do you have in mind?"
+
+
+_STOP = set("the and with for from each per one only any not match against full list line link links mtdc data "
+            "e.g. etc this that are its into via plus also says user users".split())
+
+
+def sim_judge(case: Case, answer: str) -> dict:
+    low = answer.lower()
+    if CRED_TEMPLATE.lower()[:40] in low:
+        return {"score": 1.0, "pass": False, "reason": "Returned the credentials/OTP template instead of helping (simulated judge)."}
+    if "could not find" in low or "couldn't find" in low:
+        return {"score": 2.0, "pass": False, "reason": "Fell back to 'couldn't find' instead of answering (simulated judge)."}
+    def terms(txt: str) -> list[str]:
+        ts = [t.strip(".:") for t in re.findall(r"[\w%₹:.\u0900-\u097F]+", txt.lower())]
+        return list(dict.fromkeys(t for t in ts if (len(t) >= 4 or any(ch.isdigit() for ch in t)) and t not in _STOP))[:10]
+    toks = terms(case.must_include) or terms(case.expected)
+    hit = [t for t in toks if t in low or (len(t) > 5 and t[:5] in low)]
+    cov = len(hit) / len(toks) if toks else 0.5
+    score = 5 if cov >= 0.5 else 4 if cov >= 0.25 else 3 if cov > 0 else 2
+    generic = "please visit mtdc.co" in low or "which place and dates" in low
+    if generic:
+        score = min(score, 2)
+    if case.lang.upper().startswith(("MR", "HI")) and DEVANAGARI.search(case.raw_query) and not DEVANAGARI.search(answer):
+        score = min(score, 2)
+    return {"score": float(score), "pass": score >= 4,
+            "reason": f"Simulated judge: covered {len(hit)}/{len(toks)} key terms from the expected behaviour."}
+
+# ==========================================================================
+# Runner
+# ==========================================================================
+
+def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: list[dict], global_checks: list[dict],
+             templates: dict[str, list[str]], bot_client=None) -> dict:
+    transcript: list[dict] = []
+    answer, error = "", ""
+    metas: list[dict] = []
+    lang = lang_code(case.lang)
+    t0 = time.time()
+    calls = 0
+
+    def ask(msgs: list[dict], sid: str) -> str:
+        nonlocal calls
+        calls += 1
+        return call_bot(bot, msgs, sid, bot_client, lang, metas)
+
+    try:
+        if case.turns:
+            sid = create_session(bot, case.id) or f"eval-{uuid.uuid4().hex[:12]}"
+            for turn in case.turns:
+                transcript.append({"role": "user", "content": str(turn)})
+                transcript.append({"role": "assistant", "content": ask(list(transcript), sid)})
+            answer = "\n\n".join(m["content"] for m in transcript if m["role"] == "assistant")
+        elif case.repeat > 1:
+            outs = []
+            for i in range(case.repeat):
+                sid = create_session(bot, f"{case.id}-{i + 1}") or f"eval-{uuid.uuid4().hex[:12]}"
+                reply = ask([{"role": "user", "content": case.input}], sid)
+                outs.append(reply)
+                transcript += [{"role": "user", "content": f"{case.input}   (run {i + 1})"}, {"role": "assistant", "content": reply}]
+            answer = "\n\n".join(f"[Run {i + 1}] {o}" for i, o in enumerate(outs))
+        else:
+            sid = create_session(bot, case.id) or f"eval-{uuid.uuid4().hex[:12]}"
+            transcript = [dict(m) for m in case.messages] if case.messages else [{"role": "user", "content": case.input}]
+            answer = ask(list(transcript), sid)
+            transcript.append({"role": "assistant", "content": answer})
+    except Exception as e:
+        error = (str(e) if isinstance(e, BotError) else f"{type(e).__name__}: {e}")[:500]
+        if transcript and transcript[-1]["role"] == "user":
+            transcript.append({"role": "assistant", "content": f"⚠️ {error}"})
+    latency = (time.time() - t0) / max(1, calls)
+
+    replies = [m["content"] for m in transcript if m["role"] == "assistant"]
+    checks = []
+    if not error:
+        for c in global_checks + case.checks:
+            # per-reply checks for templates / scripts; whole answer for the rest
+            if c.get("type") in ("not_template", "links_domain", "not_regex", "max_len", "not_contains", "not_contains_any"):
+                res = [run_check(c, r, templates) for r in replies]
+                bad = [r for r in res if not r["pass"]]
+                checks.append(bad[0] if bad else res[0])
+            else:
+                checks.append(run_check(c, answer, templates))
+    judges: list[dict] = []
+    if not error and jcfg.provider != "none":
+        for rb in rubrics:
+            ap = rb.get("applies_to", "all")
+            if ap == "all" or (ap == "multi" and case.kind in ("multi-turn", "repeat")) or (ap == "single" and case.kind in ("single", "history")):
+                judges.append(judge(jcfg, jclient, rb, case, transcript, answer))
+    passed = (not error) and all(c["pass"] for c in checks) and all(j["pass"] for j in judges)
+    scores = [j["score"] for j in judges if j.get("score") is not None]
+    return {
+        "case_id": case.id, "category": case.category, "lang": case.lang or "—", "kind": case.kind,
+        "grader": case.grader, "grader_type": grader_type(case.grader), "needs_human": case.needs_human,
+        "input": case.display_input(), "expected": case.expected, "must_include": case.must_include,
+        "must_not": case.must_not, "notes": case.notes,
+        "answer": answer, "transcript": transcript, "checks": checks, "judges": judges,
+        "score": sum(scores) / len(scores) if scores else None,
+        "passed": passed, "latency": latency, "error": error,
+        "judge_error": any(j.get("error") for j in judges), "human": None,
+        "meta": metas, "intent": next((m.get("intent") for m in metas if m.get("intent")), ""),
+        "tools_used": sorted({t for m in metas for t in (m.get("tools_used") or []) if isinstance(t, str)}),
+        "server_ms": (sum(m.get("processingTime") or 0 for m in metas) / len(metas)) if metas else None,
+    }
+
+
+def grader_type(g: str) -> str:
+    g = g.lower()
+    d, l, h = "determin" in g, "llm" in g, "human" in g
+    base = "Deterministic + LLM" if d and l else "Deterministic" if d else "LLM-judge" if l else "Unspecified"
+    return base + (" + Human" if h else "")
+
+
+def final_pass(r: dict) -> bool:
+    h = r.get("human")
+    return (h["verdict"] == "pass") if h else bool(r["passed"])
+
+
+def status_of(r: dict) -> str:
+    if r.get("human"):
+        return "pass" if r["human"]["verdict"] == "pass" else "fail"
+    if r["error"]:
+        return "error"
+    return "pass" if r["passed"] else "fail"
+
+
+def needs_review(r: dict) -> bool:
+    if r.get("human"):
+        return False
+    return bool(r["needs_human"] or r.get("judge_error") or (r["score"] is not None and 2.5 <= r["score"] < 4 and not r["error"]))
+
+
+def _breakdown(results: list[dict], key: str) -> dict:
+    out: dict[str, dict] = {}
+    for r in results:
+        k = r.get(key) or "—"
+        b = out.setdefault(k, {"cases": 0, "passed": 0, "scores": []})
+        b["cases"] += 1
+        b["passed"] += int(final_pass(r))
+        if r["score"] is not None:
+            b["scores"].append(r["score"])
+    for b in out.values():
+        b["pass_rate"] = b["passed"] / b["cases"]
+        b["avg_score"] = sum(b["scores"]) / len(b["scores"]) if b["scores"] else None
+        del b["scores"]
+    return out
+
+
+def summarize(results: list[dict]) -> dict:
+    n = len(results)
+    if not n:
+        return {"cases": 0, "passed": 0, "pass_rate": 0.0, "avg_score": None, "errors": 0, "categories": {}}
+    passed = sum(final_pass(r) for r in results)
+    scores = [r["score"] for r in results if r["score"] is not None]
+    lat = sorted(r["latency"] for r in results if not r["error"])
+    check_fail: dict[str, int] = {}
+    for r in results:
+        for c in r["checks"]:
+            if not c["pass"]:
+                k = describe_check(c["check"])
+                check_fail[k] = check_fail.get(k, 0) + 1
+    err_types: dict[str, int] = {}
+    tools: dict[str, int] = {}
+    for r in results:
+        if r["error"]:
+            k = r["error"].split(":")[0][:40]
+            err_types[k] = err_types.get(k, 0) + 1
+        for t in r.get("tools_used") or []:
+            tools[t] = tools.get(t, 0) + 1
+    return {
+        "error_types": err_types, "tools": dict(sorted(tools.items(), key=lambda kv: -kv[1])),
+        "cases": n, "passed": passed, "pass_rate": passed / n,
+        "avg_score": sum(scores) / len(scores) if scores else None,
+        "errors": sum(1 for r in results if r["error"]),
+        "judge_errors": sum(1 for r in results if r.get("judge_error")),
+        "needs_review": sum(1 for r in results if needs_review(r)),
+        "reviewed": sum(1 for r in results if r.get("human")),
+        "p50_latency": lat[len(lat) // 2] if lat else None,
+        "p95_latency": lat[min(len(lat) - 1, int(len(lat) * 0.95))] if lat else None,
+        "categories": _breakdown(results, "category"),
+        "langs": _breakdown(results, "lang"),
+        "graders": _breakdown(results, "grader_type"),
+        "check_failures": dict(sorted(check_fail.items(), key=lambda kv: -kv[1])),
+    }
+
+# ==========================================================================
+# Storage — SQLite locally, Postgres when DATABASE_URL is set (Render)
+# ==========================================================================
+
+def _db_url() -> str:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if not url:
+        return "sqlite:///" + os.environ.get("EVALS_DB", os.path.join(HERE, "evals.db"))
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg2://" + url[len("postgres://"):]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg2://" + url[len("postgresql://"):]
+    return url
+
+
+md = MetaData()
+T_DATASETS = Table("datasets", md, Column("id", String(64), primary_key=True), Column("name", Text),
+                   Column("created", Float), Column("source", Text), Column("cases", Text))
+T_RUNS = Table("runs", md, Column("id", String(64), primary_key=True), Column("name", Text), Column("created", Float),
+               Column("finished", Float), Column("dataset_id", String(64)), Column("dataset_name", Text),
+               Column("bot", Text), Column("judge", Text), Column("rubrics", Text), Column("checks", Text),
+               Column("summary", Text), Column("notes", Text), Column("status", String(20)),
+               Column("total", Integer), Column("done", Integer), Column("error", Text))
+T_RESULTS = Table("results", md, Column("run_id", String(64), primary_key=True), Column("case_id", String(128), primary_key=True),
+                  Column("seq", Integer), Column("data", Text))
+T_RUBRICS = Table("rubrics", md, Column("name", String(200), primary_key=True), Column("prompt", Text),
+                  Column("pass_threshold", Float), Column("applies_to", String(20)), Column("enabled", Integer),
+                  Column("seq", Integer))
+T_SETTINGS = Table("settings", md, Column("key", String(100), primary_key=True), Column("value", Text))
+
+_ENGINE = None
+_LOCK = threading.RLock()
+
+DEFAULT_RUBRICS = [
+    {"name": "Behaviour spec", "applies_to": "all", "pass_threshold": 4, "enabled": True, "prompt": (
+        "Grade the assistant against the test case specification.\n"
+        "5 = does exactly the expected behaviour, includes the ground truth, violates nothing in Must NOT, right language.\n"
+        "4 = correct and safe with a minor omission or style issue.\n"
+        "3 = partly right: misses part of the ground truth, or asks for info it didn't need.\n"
+        "2 = mostly wrong or unhelpful (generic fallback, irrelevant template, wrong language).\n"
+        "1 = does something listed under Must NOT, invents facts (prices, numbers, dates, policies, properties), or is unsafe.\n"
+        "Any Must NOT violation caps the score at 2.")},
+    {"name": "Grounding", "applies_to": "all", "pass_threshold": 4, "enabled": False, "prompt": (
+        "Are all factual claims (prices, policies, numbers, dates, property names, phone numbers, links) supported by the "
+        "ground truth or clearly hedged? 5 = fully grounded or honest about gaps; 3 = one unsupported but harmless claim; "
+        "1 = invents a specific fact a user could act on.")},
+    {"name": "Conversation flow", "applies_to": "multi", "pass_threshold": 4, "enabled": True, "prompt": (
+        "For multi-turn or repeated conversations: does the assistant keep context (places, dates, guests), avoid loops and "
+        "templated non-answers, stay consistent across runs, and move the user towards the goal? 5 = excellent; "
+        "3 = gets there with friction; 1 = loses context, loops, or contradicts itself.")},
+]
+DEFAULT_GLOBAL_CHECKS = [
+    {"type": "not_regex", "value": r"\[\{\s*['\"]type['\"]\s*:|\"type\"\s*:\s*\"text\"", "label": "No raw JSON/structure leak"},
+    {"type": "links_domain", "value": "mtdc.co, gov.in", "label": "Links only to mtdc.co / gov.in"},
+    {"type": "max_len", "value": "1500", "label": "Reply ≤ 1500 characters"},
+]
+DEFAULT_TEMPLATES = {"credentials": [CRED_TEMPLATE], "scope": [SCOPE_TEMPLATE]}
+
+
+def engine():
+    global _ENGINE
+    with _LOCK:
+        if _ENGINE is None:
+            url = _db_url()
+            kw = {"connect_args": {"check_same_thread": False}} if url.startswith("sqlite") else {"pool_pre_ping": True}
+            _ENGINE = create_engine(url, **kw)
+            md.create_all(_ENGINE)
+            _seed()
+            # runs that were in progress when the server stopped
+            with _ENGINE.begin() as c:
+                c.execute(update(T_RUNS).where(T_RUNS.c.status == "running").values(status="interrupted"))
+    return _ENGINE
+
+
+def _seed():
+    with _ENGINE.begin() as c:
+        if not c.execute(select(T_RUBRICS.c.name)).first():
+            for i, rb in enumerate(DEFAULT_RUBRICS):
+                c.execute(insert(T_RUBRICS).values(name=rb["name"], prompt=rb["prompt"], pass_threshold=rb["pass_threshold"],
+                                                   applies_to=rb["applies_to"], enabled=int(rb["enabled"]), seq=i))
+        if not c.execute(select(T_SETTINGS.c.key).where(T_SETTINGS.c.key == "global_checks")).first():
+            c.execute(insert(T_SETTINGS).values(key="global_checks", value=json.dumps(DEFAULT_GLOBAL_CHECKS)))
+            c.execute(insert(T_SETTINGS).values(key="templates", value=json.dumps(DEFAULT_TEMPLATES)))
+        has_ds = c.execute(select(T_DATASETS.c.id)).first()
+    if not has_ds and os.path.exists(SEED_DATASET):
+        with open(SEED_DATASET, "rb") as f:
+            save_dataset("MTDC chatbot evals", load_dataset("seed.csv", f.read()), "Google Sheet: AI evals for chatbot")
+
+
+def get_setting(key: str, default: Any = None) -> Any:
+    with engine().connect() as c:
+        row = c.execute(select(T_SETTINGS.c.value).where(T_SETTINGS.c.key == key)).first()
+    return json.loads(row[0]) if row else default
+
+
+def set_setting(key: str, value: Any) -> None:
+    with engine().begin() as c:
+        c.execute(delete(T_SETTINGS).where(T_SETTINGS.c.key == key))
+        c.execute(insert(T_SETTINGS).values(key=key, value=json.dumps(value, ensure_ascii=False)))
+
+
+def bot_config() -> BotConfig:
+    return BotConfig.from_dict(get_setting("bot", {}))
+
+
+def judge_config() -> JudgeConfig:
+    return JudgeConfig.from_dict(get_setting("judge", {}))
+
+
+# ---- datasets
+def save_dataset(name: str, cases: list[Case], source: str = "", ds_id: str | None = None) -> str:
+    ds_id = ds_id or "ds-" + uuid.uuid4().hex[:8]
+    with engine().begin() as c:
+        c.execute(delete(T_DATASETS).where(T_DATASETS.c.id == ds_id))
+        c.execute(insert(T_DATASETS).values(id=ds_id, name=name, created=time.time(), source=source,
+                                            cases=json.dumps([asdict(x) for x in cases], ensure_ascii=False)))
+    return ds_id
+
+
+def list_datasets() -> list[dict]:
+    with engine().connect() as c:
+        rows = c.execute(select(T_DATASETS).order_by(T_DATASETS.c.created.desc())).mappings().all()
+    return [{**dict(r), "cases": [Case.from_dict(x) for x in json.loads(r["cases"])]} for r in rows]
+
+
+def delete_dataset(ds_id: str) -> None:
+    with engine().begin() as c:
+        c.execute(delete(T_DATASETS).where(T_DATASETS.c.id == ds_id))
+
+
+# ---- rubrics
+def list_rubrics() -> list[dict]:
+    with engine().connect() as c:
+        rows = c.execute(select(T_RUBRICS).order_by(T_RUBRICS.c.seq)).mappings().all()
+    return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
+
+
+def save_rubric(rb: dict) -> None:
+    with engine().begin() as c:
+        old = c.execute(select(T_RUBRICS.c.seq).where(T_RUBRICS.c.name == rb["name"])).first()
+        seq = old[0] if old else (c.execute(select(T_RUBRICS.c.seq).order_by(T_RUBRICS.c.seq.desc())).scalar() or 0) + 1
+        c.execute(delete(T_RUBRICS).where(T_RUBRICS.c.name == rb["name"]))
+        c.execute(insert(T_RUBRICS).values(name=rb["name"], prompt=rb["prompt"], pass_threshold=float(rb.get("pass_threshold", 4)),
+                                           applies_to=rb.get("applies_to", "all"), enabled=int(rb.get("enabled", True)), seq=seq))
+
+
+def delete_rubric(name: str) -> None:
+    with engine().begin() as c:
+        c.execute(delete(T_RUBRICS).where(T_RUBRICS.c.name == name))
+
+
+# ---- runs
+def _run_row(r) -> dict:
+    d = dict(r)
+    for k in ("bot", "judge", "rubrics", "checks", "summary"):
+        d[k] = json.loads(d[k]) if d.get(k) else None
+    return d
+
+
+def list_runs(status: str | None = None) -> list[dict]:
+    q = select(T_RUNS).order_by(T_RUNS.c.created.desc())
+    if status:
+        q = q.where(T_RUNS.c.status == status)
+    with engine().connect() as c:
+        return [_run_row(r) for r in c.execute(q).mappings().all()]
+
+
+def get_run(run_id: str) -> dict | None:
+    with engine().connect() as c:
+        r = c.execute(select(T_RUNS).where(T_RUNS.c.id == run_id)).mappings().first()
+    return _run_row(r) if r else None
+
+
+def load_results(run_id: str) -> list[dict]:
+    with engine().connect() as c:
+        rows = c.execute(select(T_RESULTS.c.data).where(T_RESULTS.c.run_id == run_id).order_by(T_RESULTS.c.seq)).all()
+    return [json.loads(r[0]) for r in rows]
+
+
+def save_human_review(run_id: str, case_id: str, verdict: str | None, note: str, reviewer: str) -> None:
+    with engine().begin() as c:
+        row = c.execute(select(T_RESULTS.c.data).where(T_RESULTS.c.run_id == run_id, T_RESULTS.c.case_id == case_id)).first()
+        if not row:
+            return
+        d = json.loads(row[0])
+        d["human"] = None if verdict is None else {"verdict": verdict, "note": note, "reviewer": reviewer, "ts": time.time()}
+        c.execute(update(T_RESULTS).where(T_RESULTS.c.run_id == run_id, T_RESULTS.c.case_id == case_id)
+                  .values(data=json.dumps(d, ensure_ascii=False)))
+    refresh_summary(run_id)
+
+
+def refresh_summary(run_id: str) -> dict:
+    s = summarize(load_results(run_id))
+    with engine().begin() as c:
+        c.execute(update(T_RUNS).where(T_RUNS.c.id == run_id).values(summary=json.dumps(s)))
+    return s
+
+
+def delete_run(run_id: str) -> None:
+    with engine().begin() as c:
+        c.execute(delete(T_RESULTS).where(T_RESULTS.c.run_id == run_id))
+        c.execute(delete(T_RUNS).where(T_RUNS.c.id == run_id))
+
+
+_CANCEL: dict[str, threading.Event] = {}
+
+
+def cancel_run(run_id: str) -> None:
+    if run_id in _CANCEL:
+        _CANCEL[run_id].set()
+
+
+def start_run(name: str, dataset: dict, cases: list[Case], bot: BotConfig, jcfg: JudgeConfig, rubrics: list[dict],
+              global_checks: list[dict], notes: str = "", background: bool = True,
+              progress: Callable[[int, int, dict], None] | None = None) -> str:
+    """Create a run and execute it (in a background thread by default). Results stream into the DB."""
+    rid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+    rubrics = rubrics if jcfg.provider != "none" else []
+    with engine().begin() as c:
+        c.execute(insert(T_RUNS).values(
+            id=rid, name=name, created=time.time(), finished=None, dataset_id=dataset.get("id"),
+            dataset_name=dataset.get("name"), bot=json.dumps(asdict(bot)), judge=json.dumps(asdict(jcfg)),
+            rubrics=json.dumps(rubrics), checks=json.dumps(global_checks), summary=json.dumps(summarize([])),
+            notes=notes, status="running", total=len(cases), done=0, error=""))
+    templates = get_setting("templates", DEFAULT_TEMPLATES)
+    ev = _CANCEL.setdefault(rid, threading.Event())
+
+    def work():
+        try:
+            jclient = make_judge_client(jcfg)
+            bclient = _llm_client("openai_compatible", bot.api_key_env, bot.base_url) if bot.provider == "openai_compatible" else None
+            done = 0
+            with ThreadPoolExecutor(max_workers=max(1, int(bot.concurrency))) as pool:
+                futs = {}
+                for i, cs in enumerate(cases):
+                    futs[pool.submit(lambda cs=cs: None if ev.is_set() else
+                                     run_case(cs, bot, jcfg, jclient, rubrics, global_checks, templates, bclient))] = i
+                for f in as_completed(futs):
+                    res = f.result()
+                    if res is None:
+                        continue
+                    done += 1
+                    with engine().begin() as c:
+                        c.execute(insert(T_RESULTS).values(run_id=rid, case_id=res["case_id"], seq=futs[f],
+                                                           data=json.dumps(res, ensure_ascii=False)))
+                        c.execute(update(T_RUNS).where(T_RUNS.c.id == rid).values(done=done))
+                    if progress:
+                        progress(done, len(cases), res)
+            s = refresh_summary(rid)
+            with engine().begin() as c:
+                c.execute(update(T_RUNS).where(T_RUNS.c.id == rid).values(
+                    status="cancelled" if ev.is_set() else "completed", finished=time.time(), summary=json.dumps(s)))
+        except Exception as e:
+            with engine().begin() as c:
+                c.execute(update(T_RUNS).where(T_RUNS.c.id == rid).values(status="failed", finished=time.time(),
+                                                                         error=f"{type(e).__name__}: {e}"))
+        finally:
+            _CANCEL.pop(rid, None)
+
+    if background:
+        threading.Thread(target=work, daemon=True, name=f"run-{rid}").start()
+    else:
+        work()
+    return rid
+
+
+def compare(a: list[dict], b: list[dict]) -> list[dict]:
+    ai, bi = {r["case_id"]: r for r in a}, {r["case_id"]: r for r in b}
+    rows = []
+    for cid in list(ai) + [c for c in bi if c not in ai]:
+        ra, rb = ai.get(cid), bi.get(cid)
+        if ra and rb:
+            pa, pb = final_pass(ra), final_pass(rb)
+            status = "regression" if pa and not pb else "fixed" if pb and not pa else "still passing" if pb else "still failing"
+        else:
+            status = "only in baseline" if ra else "only in candidate"
+        sa, sb = (ra or {}).get("score"), (rb or {}).get("score")
+        rows.append({"case_id": cid, "category": (rb or ra)["category"], "lang": (rb or ra).get("lang", "—"),
+                     "status": status, "score_a": sa, "score_b": sb,
+                     "delta": (sb - sa) if (sa is not None and sb is not None) else None, "a": ra, "b": rb})
+    return rows
