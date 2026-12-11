@@ -24,6 +24,10 @@ from sqlalchemy import (Column, Float, Integer, MetaData, String, Table, Text, c
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEED_DATASET = os.path.join(HERE, "samples", "mtdc_eval_dataset.csv")
+BUNDLED_DATASETS = [  # (file, dataset name, source label)
+    (SEED_DATASET, "MTDC chatbot evals", "Google Sheet: AI evals for chatbot"),
+    (os.path.join(HERE, "samples", "mtdc_conversations.csv"), "MTDC full conversations", "Bundled: samples/mtdc_conversations.csv"),
+]
 
 # ==========================================================================
 # Config objects
@@ -1296,9 +1300,20 @@ def _seed():
             c.execute(insert(T_SETTINGS).values(key="templates", value=json.dumps(DEFAULT_TEMPLATES)))
             c.execute(insert(T_SETTINGS).values(key="reference", value=json.dumps(DEFAULT_REFERENCE)))
         has_ds = c.execute(select(T_DATASETS.c.id)).first()
-    if not has_ds and os.path.exists(SEED_DATASET):
-        with open(SEED_DATASET, "rb") as f:
-            save_dataset("MTDC chatbot evals", load_dataset("seed.csv", f.read()), "Google Sheet: AI evals for chatbot")
+    if not has_ds:
+        load_bundled()
+
+
+def load_bundled() -> list[str]:
+    """Create or refresh every bundled dataset (same name = replaced, keeping its id)."""
+    done = []
+    existing = {d["name"]: d["id"] for d in list_datasets()} if _ENGINE is not None else {}
+    for path, name, source in BUNDLED_DATASETS:
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                save_dataset(name, load_dataset("bundled.csv", f.read()), source, existing.get(name))
+            done.append(name)
+    return done
 
 
 def get_setting(key: str, default: Any = None) -> Any:
