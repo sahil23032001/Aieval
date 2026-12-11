@@ -1,0 +1,23 @@
+# One-click deploy: Render Dashboard → New → Blueprint → pick this repo.
+services:
+  - type: web
+    name: evals-studio
+    runtime: python
+    plan: free               # upgrade to "starter" in Render → Settings → Instance type for big runs
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DATABASE_URL
+        fromDatabase:
+          name: evals-db
+          property: connectionString
+      - key: GROQ_API_KEY
+        sync: false          # you'll be asked for it during setup
+      - key: APP_PASSWORD
+        sync: false          # password to open the app (leave empty = no login)
+databases:
+  - name: evals-db
+    plan: free               # free Postgres expires after 30 days; use basic-256mb to keep data
