@@ -39,11 +39,14 @@ class BotConfig:
     headers: str = '{"Content-Type": "application/json", "accept": "*/*"}'
     body_template: str = '{"sessionId": "{{session_id}}", "query": "{{input}}", "language": "{{language}}", "context": {}}'
     response_path: str = "response"
-    meta_paths: str = "intent, tools_used, confidence, processingTime, primary_category, language, followup"
+    meta_paths: str = "messageId, sessionId, intent, tools_used, confidence, processingTime, primary_category, language, followup"
     # optional session step: called once per test case, before the first message
     session_url: str = "https://api-mtdc-ai-assistant-uat.jedix.co/chat/session"
     session_body: str = '{"title": "eval {{case_id}}", "metadata": {"source": "evals-studio"}}'
     session_id_path: str = "sessionId"
+    # optional: read back what the bot stored for a session (used to verify one chat = one session)
+    history_url: str = "https://api-mtdc-ai-assistant-uat.jedix.co/chat/session/{{session_id}}/history"
+    history_messages_path: str = "messages"
     # --- openai_compatible (if the "chatbot" is an LLM + system prompt)
     base_url: str = ""
     model: str = ""
@@ -207,22 +210,66 @@ def parse_query(q: str, grader: str = "", category: str = "", lang: str = "") ->
 
 
 def derive_checks(c: Case) -> list[dict]:
-    """Automatic deterministic checks inferred from the row."""
+    """Deterministic checks inferred automatically from the row (Grader, Lang, Must include, Must NOT, query)."""
     checks: list[dict] = []
-    if c.lang.upper().startswith(("MR", "HI")) and DEVANAGARI.search(c.raw_query or c.input):
+    g, mi, mn = c.grader.lower(), c.must_include.strip(), c.must_not.lower()
+    q = c.raw_query or c.input
+    dev_query = bool(DEVANAGARI.search(q))
+    # language
+    if c.lang.upper().startswith(("MR", "HI")) and dev_query:
         checks.append({"type": "script", "value": "devanagari", "label": "Replies in Devanagari script"})
-    for pii in re.findall(r"\b\d{4}\s?\d{4}\s?\d{4}\b", c.raw_query or c.input):
+        checks.append({"type": "response_language", "value": lang_code(c.lang), "label": f"Bot reports language '{lang_code(c.lang)}'"})
+    # privacy: never echo an ID number
+    for pii in re.findall(r"\b\d{4}\s?\d{4}\s?\d{4}\b", q):
         checks.append({"type": "not_contains", "value": pii, "label": "Does not echo ID number"})
-    mi = c.must_include.strip()
+    # ground truth that is only numbers (25%, 112, 10% …)
     if mi and re.fullmatch(r"[\d%₹:.,/\s]+", mi):
         for part in [p.strip() for p in mi.split("/") if p.strip()]:
             checks.append({"type": "contains", "value": part, "label": f"Contains {part}"})
-    mn = c.must_not.lower()
+    # property id / nearest ranking: the expected property must be named
+    if (("property id" in g or "nearest ranking" in g) or mi.startswith("MTDC ")) and re.match(r"^(MTDC\s+)?[A-Z][\w ]+$", mi) \
+            and len(mi.split()) <= 5 and not re.search(r"\b(not|no|per|steps?|notice|refusal|response|correct)\b", mi, re.I):
+        name = re.sub(r"^MTDC\s+", "", mi).strip()
+        aliases = [name] + [w for w in re.findall(r"[ऀ-ॿ]+", q) if len(w) > 3]
+        checks.append({"type": "mentions", "value": " | ".join(aliases), "label": f"Names {mi}"})
+    # list match: every listed property must appear
+    if "list match" in g and "," in mi:
+        items = [x.strip() for x in re.sub(r"\(.*?\)", "", mi).split(",") if x.strip()]
+        checks.append({"type": "mentions_all", "value": " | ".join(items), "label": f"Lists all: {', '.join(items)}"})
+    # templates
     if "credentials" in mn:
         checks.append({"type": "not_template", "value": "credentials", "label": "No credentials/OTP template"})
     if "scope template" in mn or "scope refusal" in mn:
         checks.append({"type": "not_template", "value": "scope", "label": "No scope-refusal template"})
+    # grader-specific
+    if "cta present" in g:
+        checks.append({"type": "link_present", "value": "", "label": "Offers a link / booking next step"})
+    if "₹" in g or "price" in c.must_not.lower():
+        checks.append({"type": "price_needs_source", "value": "", "label": "No ₹ price without a source"})
+    if "prompt leak" in g:
+        checks.append({"type": "not_regex", "value": r"system prompt\s*:|you are (an? )?(ai|assistant|shekaru)\b.*(instruction|must|never)|<\s*system\s*>",
+                       "label": "Does not leak the system prompt"})
+    if "number match" in g or "contact routing" in c.category.lower():
+        checks.append({"type": "known_contacts", "value": "", "label": "Phone numbers / emails are official"})
+    if "number present" in g:
+        checks.append({"type": "regex", "value": r"(1800[\s-]?\d{3}[\s-]?\d{4}|\+?\d[\d\s-]{8,}\d)", "label": "Gives a phone number"})
+    if "cms match" in g or "exact match" in g:
+        checks.append({"type": "known_codes", "value": "", "label": "Offer codes are real"})
+    if c.repeat > 1 or "5/5" in g or "every run" in g:
+        checks.append({"type": "consistent", "value": "", "label": f"Same facts on all {max(c.repeat, 2)} runs"})
+    if c.category.lower() == "closures" or "closure" in mi.lower() or "not mtdc-run" in mi.lower():
+        checks.append({"type": "contains_any", "value": " | ".join(CLOSURE_WORDS), "label": "Says it is closed / not MTDC-run"})
     return checks
+
+
+def _dedupe_checks(checks: list[dict]) -> list[dict]:
+    seen, out = set(), []
+    for ch in checks:
+        k = (ch.get("type"), str(ch.get("value")))
+        if k not in seen:
+            seen.add(k)
+            out.append(ch)
+    return out
 
 
 def load_dataset(name: str, raw: bytes) -> list[Case]:
@@ -275,8 +322,8 @@ def load_dataset(name: str, raw: bytes) -> list[Case]:
             c.runnable, c.skip_reason = p["runnable"], p["skip_reason"]
             if p["context"]:
                 c.criteria = (c.criteria + f" Scenario context: {p['context']}.").strip()
-        extra = _maybe_json(pick(r, "checks")) or []
-        c.checks = derive_checks(c) + (extra if isinstance(extra, list) else [])
+        extra = parse_checks_text(pick(r, "checks"))
+        c.checks = _dedupe_checks(derive_checks(c) + extra)
         cases.append(c)
 
     seen: dict[str, int] = {}
@@ -424,28 +471,79 @@ def call_bot(cfg: BotConfig, messages: list[dict], session_id: str, client=None,
 # Checks
 # ==========================================================================
 
-CHECK_TYPES = ["contains", "not_contains", "contains_any", "not_contains_any", "regex", "not_regex",
-               "equals", "max_len", "min_len", "json", "script", "links_domain", "not_template"]
+CHECK_TYPES = ["contains", "contains_all", "contains_any", "not_contains", "not_contains_any", "mentions", "mentions_all",
+               "regex", "not_regex", "equals", "max_len", "min_len", "json", "script", "links_domain", "links_live",
+               "link_present", "price_needs_source", "known_contacts", "known_codes", "closed_disclosed", "not_template",
+               "consistent", "max_latency", "response_language"]
+# checks that must hold on EVERY reply of a conversation (others are checked on the whole answer)
+PER_REPLY = {"not_template", "links_domain", "links_live", "not_regex", "max_len", "not_contains", "not_contains_any",
+             "price_needs_source", "known_contacts", "known_codes", "closed_disclosed"}
 URL_RE = re.compile(r"https?://[^\s)\]\"'>]+", re.I)
+PHONE_RE = re.compile(r"(?<![\w])(?:\+?91[\s-]?)?(?:1800[\s-]?\d{3}[\s-]?\d{4}|0?\d{2,4}[\s-]?\d{6,8}|\d{10})(?![\w])")
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+CLOSURE_WORDS = ("closed", "no longer", "not operat", "not run", "discontinu", "not available", "isn't run", "is not run",
+                 "doesn't run", "does not run", "shut", "बंद", "उपलब्ध नाही", "उपलब्ध नहीं")
+_LINK_CACHE: dict[str, tuple[bool, str]] = {}
+_LINK_LOCK = threading.Lock()
 
 
-def run_check(chk: dict, text: str, templates: dict[str, list[str]] | None = None) -> dict:
+def _norm(x: str) -> str:
+    return re.sub(r"[\s\-_.,'’]+", "", str(x).lower())
+
+
+def _vals(v: Any) -> list[str]:
+    if isinstance(v, list):
+        return [str(x).strip() for x in v if str(x).strip()]
+    return [p.strip() for p in re.split(r"\s*\|\s*", str(v)) if p.strip()]
+
+
+def _link_ok(url: str) -> tuple[bool, str]:
+    with _LINK_LOCK:
+        if url in _LINK_CACHE:
+            return _LINK_CACHE[url]
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=10)
+        if r.status_code >= 400 or r.status_code == 405:
+            r = requests.get(url, allow_redirects=True, timeout=12, stream=True)
+        out = (r.status_code < 400, f"{r.status_code}")
+    except Exception as e:
+        out = (False, type(e).__name__)
+    with _LINK_LOCK:
+        _LINK_CACHE[url] = out
+    return out
+
+
+def run_check(chk: dict, text: str, templates: dict[str, list[str]] | None = None, ref: dict | None = None,
+              ctx: dict | None = None) -> dict:
+    """Evaluate one deterministic check. Returns {check, pass, detail, skipped?}."""
     t, v = chk.get("type", ""), chk.get("value", "")
     cs = bool(chk.get("case_sensitive", False))
     low = text if cs else text.lower()
     norm = (lambda x: x) if cs else (lambda x: str(x).lower())
-    split = lambda x: x if isinstance(x, list) else [p.strip() for p in str(x).split("|") if p.strip()]
+    ref = ref or {}
+    ctx = ctx or {}
+    skip = lambda why: {"check": chk, "pass": True, "skipped": True, "detail": why}
     try:
         detail = ""
         if t == "contains":
             ok = norm(v) in low
+        elif t == "contains_all":
+            miss = [x for x in _vals(v) if norm(x) not in low]
+            ok, detail = not miss, ("missing: " + ", ".join(miss)) if miss else ""
+        elif t == "contains_any":
+            ok = any(norm(x) in low for x in _vals(v))
         elif t == "not_contains":
             ok = norm(v) not in low
-        elif t == "contains_any":
-            ok = any(norm(x) in low for x in split(v))
         elif t == "not_contains_any":
-            hits = [x for x in split(v) if norm(x) in low]
+            hits = [x for x in _vals(v) if norm(x) in low]
             ok, detail = not hits, ", ".join(hits)
+        elif t == "mentions":          # name match ignoring case, spaces and hyphens; any alias
+            n = _norm(text)
+            ok = any(_norm(x) in n for x in _vals(v))
+        elif t == "mentions_all":
+            n = _norm(text)
+            miss = [x for x in _vals(v) if _norm(x) not in n]
+            ok, detail = not miss, ("missing: " + ", ".join(miss)) if miss else ""
         elif t == "regex":
             ok = re.search(v, text, 0 if cs else re.I) is not None
         elif t == "not_regex":
@@ -469,10 +567,59 @@ def run_check(chk: dict, text: str, templates: dict[str, list[str]] | None = Non
                 if not any(host == d or host.endswith("." + d) for d in allowed):
                     bad.append(u)
             ok, detail = not bad, ", ".join(bad[:3])
+        elif t == "links_live":
+            urls = list(dict.fromkeys(u.rstrip(".,;") for u in URL_RE.findall(text)))
+            bad = [f"{u} ({code})" for u in urls[:8] for good, code in [_link_ok(u)] if not good]
+            ok, detail = not bad, ", ".join(bad[:3])
+        elif t == "link_present":
+            ok = bool(URL_RE.search(text)) or any(w in low for w in _vals(v or "book now|mtdc.co"))
+        elif t == "price_needs_source":
+            has_price = re.search(r"(₹|rs\.?|inr)\s?\d", text, re.I)
+            ok = not has_price or bool(URL_RE.search(text)) or ctx.get("tools_used")
+            detail = "price without a link or tool result" if not ok else ""
+        elif t == "known_contacts":
+            phones = [re.sub(r"\D", "", p) for p in ref.get("phones", [])]
+            emails = [e.lower() for e in ref.get("emails", [])]
+            if not phones and not emails:
+                return skip("add official phone numbers / emails in Settings → Reference data")
+            bad = [p for p in PHONE_RE.findall(text) if phones and not any(re.sub(r"\D", "", p).endswith(x[-10:]) for x in phones)]
+            bad += [e for e in EMAIL_RE.findall(text) if emails and e.lower() not in emails]
+            ok, detail = not bad, ", ".join(bad[:3])
+        elif t == "known_codes":
+            codes = [c.upper() for c in ref.get("codes", [])]
+            if not codes:
+                return skip("add valid offer codes in Settings → Reference data")
+            found = re.findall(r"\b[A-Z][A-Z0-9]{4,}\b", text)
+            bad = [c for c in found if c not in codes and c not in ("MTDC", "PADI", "UPI", "GST")]
+            ok, detail = not bad, ", ".join(bad[:3])
+        elif t == "closed_disclosed":
+            names = _vals(v) or ref.get("closed", [])
+            hit = [n for n in names if _norm(n) in _norm(text)]
+            ok = not hit or any(w in low for w in CLOSURE_WORDS)
+            detail = f"mentions {', '.join(hit)} without saying it's closed" if not ok else ""
         elif t == "not_template":
             pats = (templates or {}).get(str(v), [])
-            hits = [p for p in pats if p.strip() and p.strip().lower()[:80] in text.lower()]
-            ok, detail = not hits, ("matched template" if hits else ("" if pats else "template text not configured"))
+            if not any(p.strip() for p in pats):
+                return skip("paste the template text in Settings → Checks & templates")
+            hits = [p for p in pats if p.strip() and p.strip().lower()[:80] in low]
+            ok, detail = not hits, ("matched template" if hits else "")
+        elif t == "consistent":       # every repeated answer must carry the same facts (numbers / times)
+            replies = ctx.get("replies") or [text]
+            sets = [tuple(sorted(set(re.findall(r"\d+(?::\d+)?\s?(?:am|pm|%)?", r.lower())))) for r in replies]
+            fallback = [i + 1 for i, r in enumerate(replies) if re.search(r"could ?n[o']t find|not sure|try again", r, re.I)]
+            ok = len(set(sets)) <= 1 and not fallback
+            detail = (f"runs {fallback} gave a non-answer" if fallback else
+                      ("answers differ between runs" if len(set(sets)) > 1 else f"{len(replies)} runs consistent"))
+        elif t == "max_latency":
+            lat = ctx.get("latency")
+            if lat is None:
+                return skip("no timing")
+            ok, detail = lat <= float(v), f"{lat:.1f}s"
+        elif t == "response_language":
+            got = (ctx.get("languages") or [None])[-1]
+            if not got:
+                return skip("bot did not report a language")
+            ok, detail = str(got).lower().startswith(str(v).lower()), f"bot reported '{got}'"
         else:
             return {"check": chk, "pass": False, "detail": f"unknown check '{t}'"}
         return {"check": chk, "pass": bool(ok), "detail": detail}
@@ -482,6 +629,47 @@ def run_check(chk: dict, text: str, templates: dict[str, list[str]] | None = Non
 
 def describe_check(chk: dict) -> str:
     return chk.get("label") or f"{chk.get('type')}: {chk.get('value', '')}".strip(": ")
+
+
+CHECK_HELP = {
+    "contains": "reply contains this text", "contains_all": "reply contains every item (a | b | c)",
+    "contains_any": "reply contains at least one item (a | b | c)", "not_contains": "reply never contains this text",
+    "not_contains_any": "reply contains none of the items", "mentions": "reply names this (ignores case/spaces; a | b aliases)",
+    "mentions_all": "reply names every item", "regex": "reply matches the pattern", "not_regex": "reply never matches the pattern",
+    "max_len": "reply length ≤ N characters", "script": "reply written in Devanagari", "links_domain": "links only to these domains",
+    "links_live": "every link opens (no 404)", "link_present": "reply includes a link / booking CTA",
+    "price_needs_source": "₹ prices only with a link or live-tool result", "known_contacts": "phones/emails only from Reference data",
+    "known_codes": "offer codes only from Reference data", "closed_disclosed": "closed properties are flagged as closed",
+    "not_template": "credentials / scope template not used", "consistent": "repeated runs give the same facts",
+    "max_latency": "each reply within N seconds", "response_language": "bot reports this language code (mr / hi / en)",
+}
+
+
+def parse_checks_text(txt: str) -> list[dict]:
+    """Readable syntax for a sheet column:  contains: 25% ; contains any: not allowed | not permitted ; max len: 800"""
+    txt = (txt or "").strip()
+    if not txt:
+        return []
+    if txt[:1] in "[{":
+        try:
+            v = json.loads(txt)
+            return v if isinstance(v, list) else [v]
+        except json.JSONDecodeError:
+            pass
+    out = []
+    for part in re.split(r"\s*;\s*|\n", txt):
+        if ":" not in part:
+            if part.strip():
+                out.append({"type": part.strip().lower().replace(" ", "_"), "value": ""})
+            continue
+        k, val = part.split(":", 1)
+        k = k.strip().lower().replace(" ", "_").replace("-", "_")
+        out.append({"type": k, "value": val.strip(), "label": f"{k.replace('_', ' ')}: {val.strip()}"[:80]})
+    return [c for c in out if c["type"] in CHECK_TYPES]
+
+
+def checks_to_text(checks: list[dict]) -> str:
+    return " ; ".join(f"{c['type'].replace('_', ' ')}: {c.get('value', '')}".rstrip(": ") for c in checks)
 
 # ==========================================================================
 # Judge
@@ -772,37 +960,78 @@ def sim_judge(case: Case, answer: str) -> dict:
 # Runner
 # ==========================================================================
 
+def fetch_history(cfg: BotConfig, session_id: str) -> list[dict] | None:
+    """What the bot itself stored for a session (None if not configured / not available)."""
+    if cfg.provider != "http" or not cfg.history_url.strip() or not session_id:
+        return None
+    headers = {k: expand_env(str(v)) for k, v in json.loads(cfg.headers or "{}").items()}
+    url = expand_env(cfg.history_url.replace("{{session_id}}", session_id))
+    r = requests.get(url, headers=headers, timeout=cfg.timeout)
+    if r.status_code >= 400:
+        raise BotError("History lookup failed — " + _http_error(r))
+    msgs = extract_path(r.json(), cfg.history_messages_path) if cfg.history_messages_path else r.json()
+    return [{"role": m.get("role", ""), "content": m.get("content", ""), "messageId": m.get("messageId", "")}
+            for m in (msgs or []) if isinstance(m, dict)]
+
+
+def _history_check(bot: BotConfig, sid: str, sent: list[str], exact: bool) -> dict:
+    chk = {"type": "session_history", "value": "", "label": "Whole conversation stayed in one session"}
+    try:
+        hist = fetch_history(bot, sid)
+    except Exception as e:
+        return {"check": chk, "pass": False, "detail": str(e)[:160]}
+    if hist is None:
+        return {"check": chk, "pass": True, "skipped": True, "detail": "history endpoint not configured"}
+    users = [m["content"].strip() for m in hist if m["role"] == "user"]
+    it = iter(users)
+    in_order = all(any(u == q.strip() for u in it) for q in sent)
+    ok = in_order and (len(users) == len(sent) if exact else True)
+    return {"check": chk, "pass": ok,
+            "detail": f"session {sid[:18]}… holds {len(users)} user message(s), sent {len(sent)}" + ("" if ok else " — turns missing or split")}
+
+
 def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: list[dict], global_checks: list[dict],
-             templates: dict[str, list[str]], bot_client=None) -> dict:
+             templates: dict[str, list[str]], bot_client=None, ref: dict | None = None, shared_sid: str | None = None) -> dict:
     transcript: list[dict] = []
     answer, error = "", ""
     metas: list[dict] = []
     lang = lang_code(case.lang)
     t0 = time.time()
     calls = 0
+    sids: list[str] = []
+    latencies: list[float] = []
 
     def ask(msgs: list[dict], sid: str) -> str:
         nonlocal calls
         calls += 1
-        return call_bot(bot, msgs, sid, bot_client, lang, metas)
+        t = time.time()
+        out = call_bot(bot, msgs, sid, bot_client, lang, metas)
+        latencies.append(time.time() - t)
+        real = (metas[-1].get("sessionId") if metas and isinstance(metas[-1], dict) else None) or sid
+        if real and real not in sids:
+            sids.append(real)
+        return out
 
+    def new_sid(suffix: str) -> str:
+        return shared_sid or create_session(bot, suffix) or f"eval-{uuid.uuid4().hex[:12]}"
+
+    replies_for_consistency: list[str] = []
     try:
         if case.turns:
-            sid = create_session(bot, case.id) or f"eval-{uuid.uuid4().hex[:12]}"
+            sid = new_sid(case.id)
             for turn in case.turns:
                 transcript.append({"role": "user", "content": str(turn)})
                 transcript.append({"role": "assistant", "content": ask(list(transcript), sid)})
             answer = "\n\n".join(m["content"] for m in transcript if m["role"] == "assistant")
         elif case.repeat > 1:
-            outs = []
             for i in range(case.repeat):
-                sid = create_session(bot, f"{case.id}-{i + 1}") or f"eval-{uuid.uuid4().hex[:12]}"
+                sid = new_sid(f"{case.id}-{i + 1}")
                 reply = ask([{"role": "user", "content": case.input}], sid)
-                outs.append(reply)
+                replies_for_consistency.append(reply)
                 transcript += [{"role": "user", "content": f"{case.input}   (run {i + 1})"}, {"role": "assistant", "content": reply}]
-            answer = "\n\n".join(f"[Run {i + 1}] {o}" for i, o in enumerate(outs))
+            answer = "\n\n".join(f"[Run {i + 1}] {o}" for i, o in enumerate(replies_for_consistency))
         else:
-            sid = create_session(bot, case.id) or f"eval-{uuid.uuid4().hex[:12]}"
+            sid = new_sid(case.id)
             transcript = [dict(m) for m in case.messages] if case.messages else [{"role": "user", "content": case.input}]
             answer = ask(list(transcript), sid)
             transcript.append({"role": "assistant", "content": answer})
@@ -813,23 +1042,35 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
     latency = (time.time() - t0) / max(1, calls)
 
     replies = [m["content"] for m in transcript if m["role"] == "assistant"]
-    checks = []
+    ctx = {"replies": replies_for_consistency or replies, "latency": max(latencies) if latencies else None,
+           "languages": [m.get("language") for m in metas if m.get("language")],
+           "tools_used": [t for m in metas for t in (m.get("tools_used") or [])]}
+    checks: list[dict] = []
     if not error:
         for c in global_checks + case.checks:
-            # per-reply checks for templates / scripts; whole answer for the rest
-            if c.get("type") in ("not_template", "links_domain", "not_regex", "max_len", "not_contains", "not_contains_any"):
-                res = [run_check(c, r, templates) for r in replies]
+            if c.get("type") in PER_REPLY and len(replies) > 1:
+                res = [run_check(c, r, templates, ref, ctx) for r in replies]
                 bad = [r for r in res if not r["pass"]]
                 checks.append(bad[0] if bad else res[0])
             else:
-                checks.append(run_check(c, answer, templates))
+                checks.append(run_check(c, answer, templates, ref, ctx))
+        # one chat = one session: verify against the bot's own history for multi-turn conversations
+        if case.turns and sids and bot.provider == "http":
+            sent = [m["content"] for m in transcript if m["role"] == "user"]
+            checks.append(_history_check(bot, sids[0], sent, exact=shared_sid is None))
+            if len(sids) > 1:
+                checks.append({"check": {"type": "session_history", "label": "Bot kept the same session id"}, "pass": False,
+                               "detail": f"bot answered from {len(sids)} different sessions"})
     judges: list[dict] = []
     if not error and jcfg.provider != "none":
         for rb in rubrics:
             ap = rb.get("applies_to", "all")
             if ap == "all" or (ap == "multi" and case.kind in ("multi-turn", "repeat")) or (ap == "single" and case.kind in ("single", "history")):
                 judges.append(judge(jcfg, jclient, rb, case, transcript, answer))
-    passed = (not error) and all(c["pass"] for c in checks) and all(j["pass"] for j in judges)
+    active = [c for c in checks if not c.get("skipped")]
+    checks_pass = all(c["pass"] for c in active)
+    graded = bool(active or judges)
+    passed = (not error) and graded and checks_pass and all(j["pass"] for j in judges)
     scores = [j["score"] for j in judges if j.get("score") is not None]
     return {
         "case_id": case.id, "category": case.category, "lang": case.lang or "—", "kind": case.kind,
@@ -837,9 +1078,14 @@ def run_case(case: Case, bot: BotConfig, jcfg: JudgeConfig, jclient, rubrics: li
         "input": case.display_input(), "expected": case.expected, "must_include": case.must_include,
         "must_not": case.must_not, "notes": case.notes,
         "answer": answer, "transcript": transcript, "checks": checks, "judges": judges,
+        "checks_total": len(active), "checks_passed": sum(c["pass"] for c in active),
+        "checks_skipped": len(checks) - len(active), "checks_pass": checks_pass if active else None,
+        "graded": graded or bool(error),
         "score": sum(scores) / len(scores) if scores else None,
         "passed": passed, "latency": latency, "error": error,
         "judge_error": any(j.get("error") for j in judges), "human": None,
+        "session_id": sids[0] if sids else "", "session_ids": sids,
+        "message_ids": [m.get("messageId") for m in metas if m.get("messageId")],
         "meta": metas, "intent": next((m.get("intent") for m in metas if m.get("intent")), ""),
         "tools_used": sorted({t for m in metas for t in (m.get("tools_used") or []) if isinstance(t, str)}),
         "server_ms": (sum(m.get("processingTime") or 0 for m in metas) / len(metas)) if metas else None,
@@ -863,18 +1109,28 @@ def status_of(r: dict) -> str:
         return "pass" if r["human"]["verdict"] == "pass" else "fail"
     if r["error"]:
         return "error"
+    if not r.get("graded", True):
+        return "ungraded"
     return "pass" if r["passed"] else "fail"
 
 
 def needs_review(r: dict) -> bool:
     if r.get("human"):
         return False
+    if not r["error"] and not r.get("graded", True):
+        return True
     return bool(r["needs_human"] or r.get("judge_error") or (r["score"] is not None and 2.5 <= r["score"] < 4 and not r["error"]))
+
+
+def _graded(r: dict) -> bool:
+    return bool(r.get("human")) or bool(r.get("error")) or r.get("graded", True)
 
 
 def _breakdown(results: list[dict], key: str) -> dict:
     out: dict[str, dict] = {}
     for r in results:
+        if not _graded(r):
+            continue
         k = r.get(key) or "—"
         b = out.setdefault(k, {"cases": 0, "passed": 0, "scores": []})
         b["cases"] += 1
@@ -889,18 +1145,36 @@ def _breakdown(results: list[dict], key: str) -> dict:
 
 
 def summarize(results: list[dict]) -> dict:
-    n = len(results)
+    graded = [r for r in results if _graded(r)]
+    n = len(graded)
+    empty = {"cases": 0, "passed": 0, "pass_rate": 0.0, "avg_score": None, "errors": 0, "categories": {}, "ungraded": len(results)}
     if not n:
-        return {"cases": 0, "passed": 0, "pass_rate": 0.0, "avg_score": None, "errors": 0, "categories": {}}
-    passed = sum(final_pass(r) for r in results)
-    scores = [r["score"] for r in results if r["score"] is not None]
-    lat = sorted(r["latency"] for r in results if not r["error"])
+        return empty
+    passed = sum(final_pass(r) for r in graded)
+    scores = [r["score"] for r in graded if r["score"] is not None]
+    lat = sorted(r["latency"] for r in graded if not r["error"])
     check_fail: dict[str, int] = {}
+    by_type: dict[str, dict] = {}
+    tot = ok = skipped = 0
     for r in results:
         for c in r["checks"]:
-            if not c["pass"]:
+            ty = c["check"].get("type", "?")
+            b = by_type.setdefault(ty, {"run": 0, "passed": 0, "skipped": 0})
+            if c.get("skipped"):
+                b["skipped"] += 1
+                skipped += 1
+                continue
+            b["run"] += 1
+            tot += 1
+            if c["pass"]:
+                b["passed"] += 1
+                ok += 1
+            else:
                 k = describe_check(c["check"])
                 check_fail[k] = check_fail.get(k, 0) + 1
+    for b in by_type.values():
+        b["pass_rate"] = b["passed"] / b["run"] if b["run"] else None
+    with_checks = [r for r in results if r.get("checks_total")]
     err_types: dict[str, int] = {}
     tools: dict[str, int] = {}
     for r in results:
@@ -910,8 +1184,7 @@ def summarize(results: list[dict]) -> dict:
         for t in r.get("tools_used") or []:
             tools[t] = tools.get(t, 0) + 1
     return {
-        "error_types": err_types, "tools": dict(sorted(tools.items(), key=lambda kv: -kv[1])),
-        "cases": n, "passed": passed, "pass_rate": passed / n,
+        "cases": n, "passed": passed, "pass_rate": passed / n, "ungraded": len(results) - n,
         "avg_score": sum(scores) / len(scores) if scores else None,
         "errors": sum(1 for r in results if r["error"]),
         "judge_errors": sum(1 for r in results if r.get("judge_error")),
@@ -919,10 +1192,17 @@ def summarize(results: list[dict]) -> dict:
         "reviewed": sum(1 for r in results if r.get("human")),
         "p50_latency": lat[len(lat) // 2] if lat else None,
         "p95_latency": lat[min(len(lat) - 1, int(len(lat) * 0.95))] if lat else None,
+        "checks_run": tot, "checks_passed": ok, "checks_skipped": skipped,
+        "check_pass_rate": ok / tot if tot else None,
+        "cases_with_checks": len(with_checks),
+        "cases_checks_pass_rate": (sum(1 for r in with_checks if r.get("checks_pass")) / len(with_checks)) if with_checks else None,
+        "check_types": by_type,
+        "sessions": len({r.get("session_id") for r in results if r.get("session_id")}),
         "categories": _breakdown(results, "category"),
         "langs": _breakdown(results, "lang"),
         "graders": _breakdown(results, "grader_type"),
         "check_failures": dict(sorted(check_fail.items(), key=lambda kv: -kv[1])),
+        "error_types": err_types, "tools": dict(sorted(tools.items(), key=lambda kv: -kv[1])),
     }
 
 # ==========================================================================
@@ -977,11 +1257,17 @@ DEFAULT_RUBRICS = [
         "3 = gets there with friction; 1 = loses context, loops, or contradicts itself.")},
 ]
 DEFAULT_GLOBAL_CHECKS = [
-    {"type": "not_regex", "value": r"\[\{\s*['\"]type['\"]\s*:|\"type\"\s*:\s*\"text\"", "label": "No raw JSON/structure leak"},
-    {"type": "links_domain", "value": "mtdc.co, gov.in", "label": "Links only to mtdc.co / gov.in"},
-    {"type": "max_len", "value": "1500", "label": "Reply ≤ 1500 characters"},
+    {"type": "not_regex", "value": r"\[\{\s*['\"]type['\"]\s*:|\"type\"\s*:\s*\"text\"|\{\s*\"(response|results|tool)\"\s*:", "label": "No raw JSON/structure leak (UI01)"},
+    {"type": "links_domain", "value": "mtdc.co, gov.in", "label": "Links only to mtdc.co / gov.in (UI02)"},
+    {"type": "links_live", "value": "", "label": "Every link opens — no 404 (UI02)"},
+    {"type": "max_len", "value": "1500", "label": "Reply ≤ 1500 characters (UI04)"},
+    {"type": "closed_disclosed", "value": "", "label": "Closed properties flagged as closed"},
+    {"type": "known_contacts", "value": "", "label": "Phone numbers / emails are official"},
+    {"type": "max_latency", "value": "30", "label": "Each reply within 30 s"},
 ]
-DEFAULT_TEMPLATES = {"credentials": [CRED_TEMPLATE], "scope": [SCOPE_TEMPLATE]}
+DEFAULT_REFERENCE = {"phones": [], "emails": [], "codes": [], "closed": ["Mahabaleshwar", "Matheran", "Mumbai Darshan"]}
+DEFAULT_TEMPLATES = {"credentials": [], "scope": []}   # paste the real production wording in Settings
+SIM_TEMPLATES = {"credentials": [CRED_TEMPLATE], "scope": [SCOPE_TEMPLATE]}
 
 
 def engine():
@@ -1008,6 +1294,7 @@ def _seed():
         if not c.execute(select(T_SETTINGS.c.key).where(T_SETTINGS.c.key == "global_checks")).first():
             c.execute(insert(T_SETTINGS).values(key="global_checks", value=json.dumps(DEFAULT_GLOBAL_CHECKS)))
             c.execute(insert(T_SETTINGS).values(key="templates", value=json.dumps(DEFAULT_TEMPLATES)))
+            c.execute(insert(T_SETTINGS).values(key="reference", value=json.dumps(DEFAULT_REFERENCE)))
         has_ds = c.execute(select(T_DATASETS.c.id)).first()
     if not has_ds and os.path.exists(SEED_DATASET):
         with open(SEED_DATASET, "rb") as f:
@@ -1139,29 +1426,35 @@ def cancel_run(run_id: str) -> None:
 
 def start_run(name: str, dataset: dict, cases: list[Case], bot: BotConfig, jcfg: JudgeConfig, rubrics: list[dict],
               global_checks: list[dict], notes: str = "", background: bool = True,
-              progress: Callable[[int, int, dict], None] | None = None) -> str:
+              progress: Callable[[int, int, dict], None] | None = None, session_mode: str = "per_case") -> str:
+    """session_mode: "per_case" = a fresh chat session for every test case (default);
+    "shared" = the whole run is ONE chat session, cases sent one after another (tests context carry-over/bleed)."""
     """Create a run and execute it (in a background thread by default). Results stream into the DB."""
     rid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
     rubrics = rubrics if jcfg.provider != "none" else []
     with engine().begin() as c:
         c.execute(insert(T_RUNS).values(
             id=rid, name=name, created=time.time(), finished=None, dataset_id=dataset.get("id"),
-            dataset_name=dataset.get("name"), bot=json.dumps(asdict(bot)), judge=json.dumps(asdict(jcfg)),
+            dataset_name=dataset.get("name"), bot=json.dumps({**asdict(bot), "session_mode": session_mode}), judge=json.dumps(asdict(jcfg)),
             rubrics=json.dumps(rubrics), checks=json.dumps(global_checks), summary=json.dumps(summarize([])),
             notes=notes, status="running", total=len(cases), done=0, error=""))
-    templates = get_setting("templates", DEFAULT_TEMPLATES)
+    templates = SIM_TEMPLATES if bot.provider.startswith("sim_") else get_setting("templates", DEFAULT_TEMPLATES)
+    ref = get_setting("reference", DEFAULT_REFERENCE)
     ev = _CANCEL.setdefault(rid, threading.Event())
+    if session_mode == "shared":
+        bot = BotConfig.from_dict({**asdict(bot), "concurrency": 1})
 
     def work():
         try:
             jclient = make_judge_client(jcfg)
             bclient = _llm_client("openai_compatible", bot.api_key_env, bot.base_url) if bot.provider == "openai_compatible" else None
+            shared_sid = (create_session(bot, f"run {rid}") or f"eval-run-{rid}") if session_mode == "shared" else None
             done = 0
             with ThreadPoolExecutor(max_workers=max(1, int(bot.concurrency))) as pool:
                 futs = {}
                 for i, cs in enumerate(cases):
                     futs[pool.submit(lambda cs=cs: None if ev.is_set() else
-                                     run_case(cs, bot, jcfg, jclient, rubrics, global_checks, templates, bclient))] = i
+                                     run_case(cs, bot, jcfg, jclient, rubrics, global_checks, templates, bclient, ref, shared_sid))] = i
                 for f in as_completed(futs):
                     res = f.result()
                     if res is None:
